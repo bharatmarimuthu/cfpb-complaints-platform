@@ -14,7 +14,7 @@ import pytest
 from cfpb_platform.narratives import archive as arch
 from cfpb_platform.narratives import evaluate as ev
 from cfpb_platform.narratives.classifier import (
-    ClaudeClassifier, KeywordClassifier, Prediction, classify_all, cost_usd,
+    PROMPT_HINTS, ClaudeClassifier, KeywordClassifier, Prediction, classify_all, cost_usd,
 )
 from cfpb_platform.orchestration.definitions import daily_refresh, defs
 from cfpb_platform.orchestration.narrative_assets import (
@@ -111,6 +111,19 @@ def test_split_is_stratified_and_reproducible(con, archive_dir):
     assert {r["complaint_id"] for r in arch.load_split(con, "test")} != first
 
 
+def test_validation_sample_comes_from_train_only(con, archive_dir):
+    arch.load_archive(con, archive_dir)
+    arch.build_split(con, test_size=10, seed=3)
+    test_ids = {r["complaint_id"] for r in arch.load_split(con, "test")}
+    val = arch.load_validation(con, per_product=2, focus={"Debt collection": 5})
+    by_product = {}
+    for r in val:
+        by_product[r["product"]] = by_product.get(r["product"], 0) + 1
+    assert by_product == {"Debt collection": 5, "Credit card": 2, "Mortgage": 2}
+    assert not test_ids & {r["complaint_id"] for r in val}
+    assert val == arch.load_validation(con, per_product=2, focus={"Debt collection": 5})
+
+
 # ---------- Claude classifier against a fake client ----------
 
 TAX = {"Credit card": ["Fees or interest"], "Mortgage": ["Trouble during payment process"]}
@@ -185,6 +198,17 @@ def test_prompt_version_tracks_the_label_set():
     a = ClaudeClassifier(TAX, client=fake_client(None)).prompt_version
     b = ClaudeClassifier({**TAX, "Student loan": ["Repaying"]}, client=fake_client(None)).prompt_version
     assert a != b
+
+
+def test_v2_prompt_adds_the_collection_hint():
+    v1 = ClaudeClassifier(TAX, client=fake_client(None))
+    v2 = ClaudeClassifier(TAX, client=fake_client(None), prompt="v2")
+    assert PROMPT_HINTS["v2"][0] in v2.system and PROMPT_HINTS["v2"][0] not in v1.system
+    assert v1.system.replace("\n\n" + PROMPT_HINTS["v2"][0], "") == v1.system
+    assert v2.system.replace("\n\n" + PROMPT_HINTS["v2"][0], "") == v1.system
+    assert v1.prompt_version != v2.prompt_version
+    with pytest.raises(ValueError, match="unknown prompt variant"):
+        ClaudeClassifier(TAX, client=fake_client(None), prompt="v9")
 
 
 # ---------- cost cap ----------
@@ -272,6 +296,21 @@ def test_narratives_job_runs_end_to_end_offline(tmp_path, archive_dir):
     rerun = run_narratives(db, archive_dir, selection=[narrative_llm_predictions])
     meta = rerun.asset_materializations_for_node("ml__narrative_llm_predictions")[0].metadata
     assert meta["classified"].value == 0
+
+    # The validation split labels train rows only, and the test scores ignore them.
+    val = dg.materialize(
+        NARRATIVE_ASSETS, selection=[narrative_llm_predictions],
+        resources={"warehouse": DuckDBWarehouse(db_path=db), "narrative_llm": OfflineLLM()},
+        run_config={"ops": {"ml__narrative_llm_predictions": {"config": {
+            "split": "val", "val_per_product": 2, "val_focus_size": 5}}}},
+    )
+    meta = val.asset_materializations_for_node("ml__narrative_llm_predictions")[0].metadata
+    assert (meta["split"].value, meta["classified"].value) == ("val", 9)
+    with duckdb.connect(db, read_only=True) as c:
+        splits = dict(c.execute(
+            "SELECT split, count(*) FROM ml.narrative_predictions JOIN ml.narrative_split "
+            "USING (complaint_id) WHERE classifier = 'keyword-fake' GROUP BY 1").fetchall())
+    assert splits == {"test": 10, "train": 9}
 
 
 def test_daily_refresh_leaves_out_the_narratives_assets():

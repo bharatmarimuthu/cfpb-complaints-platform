@@ -150,3 +150,28 @@ def load_split(con: duckdb.DuckDBPyConnection, split: str) -> list[dict]:
         [split],
     ).fetchall()
     return [dict(zip(("complaint_id", "product", "issue", "narrative"), r)) for r in rows]
+
+
+def load_validation(con: duckdb.DuckDBPyConnection, per_product: int,
+                    focus: dict[str, int] | None = None, seed: str = "val") -> list[dict]:
+    """A seeded sample of the *train* split for trying prompt changes.
+
+    Prompt changes are judged here, never on the test split, so the test score
+    stays an honest estimate. Takes `per_product` rows from each product, or
+    the count in `focus` for products a change targets.
+    """
+    focus = focus or {}
+    rows = con.execute(
+        """
+        SELECT n.complaint_id, n.product, n.issue, n.narrative,
+               row_number() OVER (PARTITION BY n.product ORDER BY md5(? || n.complaint_id)) AS rn
+        FROM archive.narratives n JOIN ml.narrative_split s USING (complaint_id)
+        WHERE s.split = 'train'
+        ORDER BY n.complaint_id
+        """,
+        [seed],
+    ).fetchall()
+    return [
+        dict(zip(("complaint_id", "product", "issue", "narrative"), r[:4]))
+        for r in rows if r[4] <= focus.get(r[1], per_product)
+    ]

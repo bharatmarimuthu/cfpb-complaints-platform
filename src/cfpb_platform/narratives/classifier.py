@@ -53,7 +53,28 @@ class Classifier(Protocol):
     def classify(self, complaint_id: str, narrative: str) -> Prediction: ...
 
 
-def build_system_prompt(tax: dict[str, list[str]]) -> str:
+DEBT_COLLECTION = "Debt collection"
+CREDIT_REPORTING = "Credit reporting or other personal consumer reports"
+
+# Extra guidance appended to the instructions, by prompt variant. "v1" is the
+# zero-shot prompt. "v2" adds how consumers actually file collection disputes:
+# in the training split, 95% of narratives about a collection account on a
+# credit report were filed under Debt collection, but v1 Claude read them as
+# credit-report disputes. Variants are judged on a sample of the train split
+# (archive.load_validation), never on the test split.
+PROMPT_HINTS: dict[str, tuple[str, ...]] = {
+    "v1": (),
+    "v2": (
+        f"A complaint about a collection account (a debt that a collection agency is pursuing, "
+        f"or has reported to a credit bureau) belongs under \"{DEBT_COLLECTION}\", even when what "
+        f"the consumer wants is for it to be removed from their credit report. Choose "
+        f"\"{CREDIT_REPORTING}\" when the grievance is with a credit bureau or with how an "
+        f"account that is not in collections is being reported.",
+    ),
+}
+
+
+def build_system_prompt(tax: dict[str, list[str]], hints: tuple[str, ...] = ()) -> str:
     lines = [
         "You label complaints that consumers sent to the U.S. Consumer Financial Protection "
         "Bureau (CFPB). Each complaint is a narrative the consumer wrote in their own words.",
@@ -61,6 +82,7 @@ def build_system_prompt(tax: dict[str, list[str]]) -> str:
         "Pick the product and issue the consumer would most likely have chosen from the CFPB's "
         "list below. The issue must be one listed under the product you pick. When a complaint "
         "touches several, pick the one the consumer's main grievance is about.",
+        *(line for hint in hints for line in ("", hint)),
         "",
         "The CFPB already replaced personal details with XXXX and dates with XX/XX/XXXX; those "
         "are not personal information. In pii_types, list only personal information that is "
@@ -123,9 +145,12 @@ class ClaudeClassifier:
     """
 
     def __init__(self, tax: dict[str, list[str]], model: str = "claude-opus-5-5",
-                 effort: str = "low", max_tokens: int = 4000, client=None):
+                 effort: str = "low", max_tokens: int = 4000, client=None,
+                 prompt: str = "v1"):
         if model not in PRICES:
             raise ValueError(f"no price for {model}; add it to PRICES")
+        if prompt not in PROMPT_HINTS:
+            raise ValueError(f"unknown prompt variant {prompt!r}; one of {sorted(PROMPT_HINTS)}")
         import anthropic  # imported here so the offline tests don't need credentials
 
         self.client = client or anthropic.Anthropic(max_retries=4)
@@ -135,7 +160,8 @@ class ClaudeClassifier:
         self.effort = effort
         self.max_tokens = max_tokens
         self.tax = tax
-        self.system = build_system_prompt(tax)
+        self.prompt = prompt
+        self.system = build_system_prompt(tax, PROMPT_HINTS[prompt])
         self.schema = output_schema(tax)
         self.prompt_version = prompt_version(self.system, self.schema)
 
