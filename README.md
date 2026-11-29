@@ -26,7 +26,7 @@ python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 
-pytest                              # 38 offline tests (incl. end-to-end Dagster runs)
+pytest                              # 42 offline tests (incl. end-to-end Dagster runs)
 
 # Load one week to try it out
 python -m cfpb_platform.ingest --start 2026-10-01 --end 2026-10-07
@@ -221,7 +221,7 @@ Three Dagster asset checks on `raw/complaints` run after every load and before d
 
 | Job | Steps |
 |---|---|
-| `pytest (Python 3.10, 3.12)` | `dagster definitions validate`, then all 38 tests, including the Dagster end-to-end and quality-gate runs against the fake API |
+| `pytest (Python 3.10, 3.12)` | `dagster definitions validate`, then all 42 tests, including the Dagster end-to-end and quality-gate runs against the fake API |
 | `dbt build on synthetic data` | load 5,000 synthetic complaints → `dbt build` → reload the same IDs with changed content → `dbt build` again |
 
 ### Design decisions
@@ -256,14 +256,27 @@ archive/narratives -> ml/narrative_split -> ml/narrative_baseline_predictions ->
 | Classifier | Product accuracy | Product macro-F1 | Issue accuracy | Issue macro-F1 | Cost |
 |---|---|---|---|---|---|
 | TF-IDF + logistic regression | 0.799 | 0.667 | 0.499 | 0.232 | $0 |
-| Claude Opus 5.5 (effort `low`), zero-shot | 0.788 | **0.777** | 0.470 | **0.386** | $3.83 |
+| Claude Opus 5.5 (effort `low`), prompt v1 (zero-shot) | 0.788 | 0.777 | 0.470 | **0.386** | $3.83 |
+| Claude Opus 5.5 (effort `low`), prompt v2 (+ one collections hint) | **0.834** | **0.797** | 0.480 | 0.377 | $3.72 |
 
-Issue is scored as the (product, issue) pair, since CFPB reuses issue names across products. All 999 Claude calls succeeded: no refusals, no fallbacks, no errors. With the system prompt cached, a call costs about $0.003; the first wave of parallel calls pays about $0.02 each to write the cache.
+Issue is scored as the (product, issue) pair, since CFPB reuses issue names across products. All 1,998 Claude calls on the test split succeeded: no refusals, no fallbacks, no errors. With the system prompt cached, a call costs about $0.003; the first wave of parallel calls pays about $0.02 each to write the cache.
 
 **What the numbers say.**
-- **Claude is better on most classes, slightly worse on accuracy.** It has higher F1 on 9 of 11 products, and the gap is widest on the small ones (prepaid card 0.70 vs 0.14, debt or credit management 0.62 vs 0.20). Macro-F1 weights every class equally, so it rises by 0.11 on product and 0.15 on issue. The baseline wins on raw accuracy because it learned the archive's class mix, and the biggest class happens to be the one Claude misses most.
-- **Nearly all of Claude's lost accuracy is one ambiguity.** Claude labeled 90 of the 273 debt-collection complaints as credit reporting. Those narratives typically dispute a collection account *on a credit report*. The consumer filed under debt collection, while Claude read them as credit-report disputes. Both readings are defensible, and CFPB's form allows only one. The archive's mix makes it worse: only 463 of its 10,002 narratives are credit reporting, far below that product's share of all complaints, so the baseline learned to rarely predict it. Without those 90, Claude's product accuracy would be about 0.88.
-- **The PII flag found almost nothing, because there was almost nothing to find.** Claude flagged 2 of 999 narratives. Both name a small business that could identify the consumer. A regex scan of all 999 for emails, phone numbers, SSNs, long account numbers and street addresses found no matches. CFPB's scrubbing held on this sample, so the flag would matter more on unscrubbed text, for example at intake.
+- **v1 was better on most classes, but worse on accuracy.** Zero-shot Claude had higher F1 on 9 of 11 products, and the gap was widest on the small ones (prepaid card 0.70 vs 0.14, debt or credit management 0.62 vs 0.20). So its macro-F1 was 0.11 higher on product and 0.15 higher on issue. But the baseline still won on raw accuracy.
+- **Nearly all of v1's lost accuracy came from one ambiguity.** v1 labeled 90 of the 273 debt-collection complaints as credit reporting. These narratives typically dispute a collection account *on a credit report*. Claude read them as credit-report disputes, but in this archive 95% of such training narratives were filed under debt collection.
+- **v2 adds one paragraph to the prompt saying how these get filed, and that fixed most of it.**
+  - The prompt change was judged on a validation sample of the *training* split: 80 debt collection, 80 credit reporting, and 10 per other product, none of them in the test set.
+  - On that sample, debt-collection product accuracy rose from 0.66 to 0.86. Credit reporting moved from 0.98 to 0.95 (two narratives), and the other products changed by one narrative.
+  - On the test split, debt collection labeled as credit reporting fell from 90 to 40, and product accuracy rose to 0.834, now ahead of the baseline.
+  - Every other product's F1 stayed within 0.015 of v1.
+- **Issue accuracy is still the baseline's.** With 118 product/issue pairs, many of them near-synonyms, the baseline (0.499) still edges out Claude (0.480). Claude's issue macro-F1 is far higher (0.38 vs 0.23), so it is much better on the rare issues and slightly worse on the common ones the baseline learned from frequency.
+- **The PII flag found almost nothing, because there was almost nothing to find.**
+  - On the test split, v1 flagged 2 of 999 narratives and v2 flagged 3.
+  - Both prompts flagged the same two as "other". Each names a small business that could identify the consumer.
+  - v2's third flag is a false positive: it read "Sam's Club" as a person's name.
+  - On the validation sample, both prompts caught a real miss by CFPB's scrubbing. A support agent's first name was left in, while the same narrative redacts another agent's name as XXXX.
+  - A regex scan of all 999 for emails, phone numbers, SSNs, long account numbers and street addresses found no matches (names can't be found that way).
+  - CFPB's scrubbing held on this sample, so the flag would matter more on unscrubbed text, for example at intake.
 
 ### Running it
 
@@ -274,7 +287,14 @@ export ANTHROPIC_API_KEY=...        # only the Claude step needs it
 dagster job execute -m cfpb_platform.orchestration.definitions -j narrative_eval
 ```
 
-To try the Claude step cheaply first, launch `ml/narrative_llm_predictions` from the UI with config `{"limit": 20}`. The model, effort, cost cap and parallelism are settings on the `narrative_llm` resource (default: `claude-opus-5-5`, `low`, $10, 8 workers).
+To try the Claude step cheaply first, launch `ml/narrative_llm_predictions` from the UI with config `{"limit": 20}`. The model, effort, prompt variant, cost cap and parallelism are settings on the `narrative_llm` resource (default: `claude-opus-5-5`, `low`, `v2`, $10, 8 workers).
+
+To try a prompt change, add a variant to `PROMPT_HINTS` in `narratives/classifier.py`. Then label the validation sample with each variant and compare them there, not on the test split:
+
+```bash
+dagster asset materialize -m cfpb_platform.orchestration.definitions --select ml/narrative_llm_predictions \
+  --config-json '{"ops":{"ml__narrative_llm_predictions":{"config":{"split":"val"}}},"resources":{"narrative_llm":{"config":{"prompt":"v2"}}}}'
+```
 
 ### Design decisions
 
@@ -283,8 +303,9 @@ To try the Claude step cheaply first, launch `ml/narrative_llm_predictions` from
 3. **Structured output with the label list as an enum.** Claude's answer is restricted to CFPB's own products, issues and a fixed set of PII types, so every answer parses and no answer invents a label. Calls that fail (refusal, API error) count as wrong rather than being dropped, so a classifier can't raise its score by skipping hard cases.
 4. **The label list sits in a cached system prompt.** The instructions and all 118 labels are identical on every call and marked for prompt caching, so each call pays full price only for the narrative.
 5. **A hard cost cap and resumable runs.** Predictions are saved after every wave of parallel calls, keyed by complaint, model and a hash of the prompt. A run stops before it would pass the cap, and the next run continues where it stopped. Changing the prompt or label set changes the hash, so old and new predictions are never mixed.
-6. **No database lock during API calls.** DuckDB allows one writer. The Claude step reads its inputs, closes the file, and reopens it only briefly to save each wave, so a long run doesn't block the daily ingestion.
+6. **No database lock during API calls.** DuckDB allows one writer at a time. The Claude step reads its inputs, closes the file, and reopens it only briefly to save each wave, so a long run doesn't block the daily ingestion. In the other direction, every warehouse connection waits up to 5 minutes for another writer to let go before failing with a clear message. This was added after a validation run collided with the 03:00 `daily_refresh`.
 7. **Refusals are handled, not hidden.** On Opus the request opts into Anthropic's server-side fallback, so a safety refusal is retried on another model. The model that actually answered is recorded and priced.
 8. **PII flags have no ground truth.** CFPB doesn't label leftover personal information, so the eval reports how often flags fire and by type; flagged narratives get a manual spot check.
 9. **Offline tests.** The tests and CI use a keyword classifier in place of Claude, and a fake client to check the exact request (cached system prompt, enum schema, fallback) and response handling (parsing, refusals, pricing). No test calls the API.
-10. **The archive may be a sample.** July 2026 has exactly 10,002 narratives (1.5% of complaints), and credit reporting, the largest product overall, has only 463 of them. Results describe this archive, not all complaints.
+10. **Prompt changes are tuned on training data, not on the test set.** The v2 hint came from an error pattern on the test split, but whether it worked was decided on a separate validation sample drawn from training data. The test split was then scored once with the winning prompt. v1's test scores stay in the table, so the improvement can be checked.
+11. **The archive may be a sample.** July 2026 has exactly 10,002 narratives (1.5% of complaints), and credit reporting, the largest product overall, has only 463 of them. Results describe this archive, not all complaints.
