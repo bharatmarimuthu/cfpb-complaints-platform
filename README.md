@@ -15,7 +15,7 @@ An end-to-end data platform built on the [CFPB Consumer Complaint Database](http
 | 3 | Dagster orchestration: schedules, retries, lineage | ✅ |
 | 4 | Data quality gates that block bad loads | ✅ |
 | 5 | CI/CD with GitHub Actions | ✅ |
-| 6 | LLM narrative classification + PII flagging, evaluated against labeled data | 🟡 baseline scored; Claude run pending |
+| 6 | LLM narrative classification + PII flagging, evaluated against labeled data | ✅ |
 | 7 | Complaint-volume anomaly detection | ⬜ |
 | 8 | Dashboard (pipeline health + complaint trends) | ⬜ |
 
@@ -256,9 +256,14 @@ archive/narratives -> ml/narrative_split -> ml/narrative_baseline_predictions ->
 | Classifier | Product accuracy | Product macro-F1 | Issue accuracy | Issue macro-F1 | Cost |
 |---|---|---|---|---|---|
 | TF-IDF + logistic regression | 0.799 | 0.667 | 0.499 | 0.232 | $0 |
-| Claude Opus 5.5 (effort `low`) | pending | | | | |
+| Claude Opus 5.5 (effort `low`), zero-shot | 0.788 | **0.777** | 0.470 | **0.386** | $3.83 |
 
-Issue is scored as the (product, issue) pair, since CFPB reuses issue names across products.
+Issue is scored as the (product, issue) pair, since CFPB reuses issue names across products. All 999 Claude calls succeeded: no refusals, no fallbacks, no errors. With the system prompt cached, a call costs about $0.003; the first wave of parallel calls pays about $0.02 each to write the cache.
+
+**What the numbers say.**
+- **Claude is better on most classes, slightly worse on accuracy.** It has higher F1 on 9 of 11 products, and the gap is widest on the small ones (prepaid card 0.70 vs 0.14, debt or credit management 0.62 vs 0.20). Macro-F1 weights every class equally, so it rises by 0.11 on product and 0.15 on issue. The baseline wins on raw accuracy because it learned the archive's class mix, and the biggest class happens to be the one Claude misses most.
+- **Nearly all of Claude's lost accuracy is one ambiguity.** Claude labeled 90 of the 273 debt-collection complaints as credit reporting. Those narratives typically dispute a collection account *on a credit report*. The consumer filed under debt collection, while Claude read them as credit-report disputes. Both readings are defensible, and CFPB's form allows only one. The archive's mix makes it worse: only 463 of its 10,002 narratives are credit reporting, far below that product's share of all complaints, so the baseline learned to rarely predict it. Without those 90, Claude's product accuracy would be about 0.88.
+- **The PII flag found almost nothing, because there was almost nothing to find.** Claude flagged 2 of 999 narratives. Both name a small business that could identify the consumer. A regex scan of all 999 for emails, phone numbers, SSNs, long account numbers and street addresses found no matches. CFPB's scrubbing held on this sample, so the flag would matter more on unscrubbed text, for example at intake.
 
 ### Running it
 
