@@ -43,7 +43,7 @@ class NarrativeLLM(ConfigurableResource):
 
     model: str = "claude-opus-5-5"
     effort: str = "low"
-    prompt: str = "v1"   # a key of classifier.PROMPT_HINTS
+    prompt: str = "v2"   # a key of classifier.PROMPT_HINTS; v2 won on the validation sample
     max_cost_usd: float = 10.0
     max_workers: int = 8
 
