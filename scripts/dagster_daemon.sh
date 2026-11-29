@@ -142,6 +142,18 @@ case "${1:-}" in
     echo "Removed $DAEMON_LABEL and $CODE_LABEL"
     ;;
   reload)
+    # Runs launched by the daemon execute as children of the code server, so
+    # restarting it kills them. Refuse while one is in progress (FORCE=1 overrides).
+    active="$("$PYTHON" -c '
+from dagster import DagsterInstance, DagsterRunStatus, RunsFilter
+runs = DagsterInstance.get().get_runs(RunsFilter(statuses=[
+    DagsterRunStatus.STARTING, DagsterRunStatus.STARTED, DagsterRunStatus.CANCELING]))
+print(" ".join(f"{r.job_name}:{r.run_id[:8]}" for r in runs))')"
+    if [[ -n "$active" && "${FORCE:-0}" != "1" ]]; then
+      echo "Not restarting: runs in progress ($active). Restarting would kill them." >&2
+      echo "Wait for them to finish, or rerun with FORCE=1." >&2
+      exit 1
+    fi
     launchctl kickstart -k "$DOMAIN/$CODE_LABEL"
     wait_for_code_server
     echo "Code server restarted; the daemon reconnects within 60 seconds"
