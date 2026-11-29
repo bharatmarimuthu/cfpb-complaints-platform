@@ -241,3 +241,39 @@ def test_stale_data_warns_but_does_not_block(warehouse_path):
     assert not fresh.passed and fresh.severity == dg.AssetCheckSeverity.WARN
     assert fresh.metadata["lag_days"].value == 6
     assert FCT in {e.asset_key for e in result.get_asset_materialization_events()}
+
+
+def _hold_lock(db_path, seconds):
+    """Another process that opens the warehouse for writing and keeps it open."""
+    import subprocess
+    import sys
+    proc = subprocess.Popen(
+        [sys.executable, "-c",
+         "import duckdb, sys, time; c = duckdb.connect(sys.argv[1]); print('ready', flush=True); "
+         "time.sleep(float(sys.argv[2]))", db_path, str(seconds)],
+        stdout=subprocess.PIPE, text=True)
+    assert proc.stdout.readline().strip() == "ready"
+    return proc
+
+
+def test_connection_waits_out_a_short_lock(tmp_path):
+    db = str(tmp_path / "w.duckdb")
+    holder = _hold_lock(db, 1.5)
+    try:
+        with DuckDBWarehouse(db_path=db, lock_wait_s=30).get_connection() as con:
+            assert con.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        holder.wait()
+
+
+def test_connection_gives_up_on_a_long_lock(tmp_path):
+    from cfpb_platform.orchestration.resources import WarehouseLocked
+    db = str(tmp_path / "w.duckdb")
+    holder = _hold_lock(db, 20)
+    try:
+        with pytest.raises(WarehouseLocked, match="still locked"):
+            with DuckDBWarehouse(db_path=db, lock_wait_s=1).get_connection():
+                pass
+    finally:
+        holder.kill()
+        holder.wait()

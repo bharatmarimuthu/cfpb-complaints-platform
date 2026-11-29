@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -43,16 +44,45 @@ def dbt_executable() -> str:
     return str(candidate) if candidate.exists() else "dbt"
 
 
+class WarehouseLocked(RuntimeError):
+    """Another process kept the warehouse file locked for longer than we wait."""
+
+
 class DuckDBWarehouse(ConfigurableResource):
-    """The DuckDB warehouse file shared by ingestion and dbt."""
+    """The DuckDB warehouse file shared by ingestion and dbt.
+
+    DuckDB allows one writer process at a time, so two runs that touch the file
+    at once (say the 03:00 `daily_refresh` and a hand-launched narratives run)
+    collide. Opening a connection waits up to `lock_wait_s` for the other
+    process to let go, retrying with backoff, before giving up.
+    """
 
     db_path: str
+    lock_wait_s: float = 300.0
+
+    def _connect(self) -> duckdb.DuckDBPyConnection:
+        deadline = time.monotonic() + self.lock_wait_s
+        delay = 0.5
+        while True:
+            try:
+                return warehouse.connect(self.db_path)
+            except duckdb.IOException as e:
+                if "lock" not in str(e).lower():
+                    raise
+                if time.monotonic() + delay > deadline:
+                    raise WarehouseLocked(
+                        f"{self.db_path} was still locked by another process after "
+                        f"{self.lock_wait_s:.0f}s (often a daily_refresh run). "
+                        f"Rerun once it finishes. DuckDB said: {e}"
+                    ) from e
+                time.sleep(delay)
+                delay = min(delay * 2, 15.0)
 
     @contextmanager
     def get_connection(self) -> Iterator[duckdb.DuckDBPyConnection]:
-        # DuckDB allows one writer process at a time. Closing the connection
-        # as soon as ingestion finishes lets the dbt subprocess open the file.
-        con = warehouse.connect(self.db_path)
+        # Closing the connection as soon as ingestion finishes lets the dbt
+        # subprocess open the file.
+        con = self._connect()
         try:
             yield con
         finally:

@@ -151,6 +151,8 @@ def narrative_llm_predictions(
     totals = {"errors": 0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
 
     def save(preds):
+        # Waits out a short lock from another writer. If the lock outlasts the
+        # wait, the run fails: earlier waves are saved, and a rerun resumes.
         with warehouse.get_connection() as con:
             store.save_predictions(con, classifier.name, classifier.prompt_version, preds)
         for p in preds:
