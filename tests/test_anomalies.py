@@ -273,3 +273,59 @@ def test_pipeline_end_to_end(tmp_path):
 
     again = pipeline.compute_flags(con, "robust_z", today)
     assert not again["first_run"] and again["new_flags"] == 0 and again["new_high"] == []
+
+
+# ---------- Dagster wiring ----------
+
+def test_daily_refresh_runs_detection_but_not_the_eval():
+    from dagster import AssetKey
+
+    from cfpb_platform.orchestration.definitions import defs
+
+    daily = defs.resolve_job_def("daily_refresh").asset_layer.selected_asset_keys
+    assert {AssetKey(["anomaly", k]) for k in ("lag_curve", "series_scope", "flags")} <= daily
+    assert AssetKey(["anomaly", "eval"]) not in daily
+    assert defs.resolve_job_def("anomaly_eval").asset_layer.selected_asset_keys == {AssetKey(["anomaly", "eval"])}
+
+
+def test_warn_check_is_quiet_on_first_run_then_warns_on_new_high_flags(tmp_path):
+    import dagster as dg
+
+    from cfpb_platform.orchestration.anomaly_assets import (
+        anomaly_flags, anomaly_lag_curve, anomaly_series_scope,
+    )
+    from cfpb_platform.orchestration.resources import DuckDBWarehouse
+
+    start = date(2026, 1, 5)
+    days = calendar(start, start + timedelta(days=139))
+    y = seasonal_series(rng=np.random.default_rng(8), scale=0.2)
+    y[112] = 4 * y[112] + 40
+    path = tmp_path / "w.duckdb"
+    _fake_warehouse(path, days, {("A", "Card"): y}).close()
+
+    def run(today):
+        cfg = {"today": today.isoformat()}
+        return dg.materialize(
+            [anomaly_lag_curve, anomaly_series_scope, anomaly_flags],
+            resources={"warehouse": DuckDBWarehouse(db_path=str(path))},
+            run_config={"ops": {"anomaly__series_scope": {"config": cfg},
+                                "anomaly__flags": {"config": cfg}}},
+        )
+
+    def check(result):
+        (ev,) = result.get_asset_check_evaluations()
+        return ev
+
+    first = run(days[-1])
+    assert first.success and check(first).passed           # initial backfill of flags: no alert
+
+    import duckdb
+    con = duckdb.connect(str(path))
+    con.execute("INSERT INTO marts.fct_complaints SELECT 'x' || i, ?, 'A', 'Card' FROM range(200) t(i)",
+                [int(days[120].strftime("%Y%m%d"))])
+    con.close()
+    second = run(days[-1] + timedelta(days=5))               # day 120 has now settled
+    ev = check(second)
+    assert second.success and not ev.passed                 # the run succeeds; the check only warns
+    assert ev.severity == dg.AssetCheckSeverity.WARN
+    assert ev.metadata["new_high_count"].value >= 1

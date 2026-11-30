@@ -2,7 +2,8 @@
 
 One job, `daily_refresh`, materializes everything: ingestion first, then the
 blocking quality checks on the raw load, then the dbt seed and models in
-dependency order. A schedule runs it every morning.
+dependency order, then the Phase 7 spike detection. A schedule runs it every
+morning. `narrative_eval` and `anomaly_eval` are manual-only jobs.
 """
 from __future__ import annotations
 
@@ -17,6 +18,13 @@ from dagster import (
 )
 from dagster_dbt import DbtCliResource
 
+from .anomaly_assets import (
+    EVAL_GROUP as ANOMALY_EVAL_GROUP,
+    anomaly_eval,
+    anomaly_flags,
+    anomaly_lag_curve,
+    anomaly_series_scope,
+)
 from .assets import cfpb_dbt_assets, dbt_project, raw_complaints
 from .checks import raw_complaints_checks
 from .narrative_assets import (
@@ -39,9 +47,17 @@ os.environ["CFPB_DB_PATH"] = DB_PATH
 daily_refresh = define_asset_job(
     name="daily_refresh",
     # The narratives assets work on a fixed archive and the LLM step costs
-    # money, so they're left out of the daily run.
-    selection=AssetSelection.all() - AssetSelection.groups(NARRATIVES_GROUP),
-    description="Pull new and updated complaints, then rebuild and test the dbt models.",
+    # money, so they're left out of the daily run. So is the anomaly
+    # evaluation, which refits STL tens of thousands of times. Anomaly
+    # detection itself (lag curve, scope, flags) runs daily after the marts.
+    selection=AssetSelection.all() - AssetSelection.groups(NARRATIVES_GROUP, ANOMALY_EVAL_GROUP),
+    description="Pull new and updated complaints, rebuild and test the dbt models, then flag volume spikes.",
+)
+
+anomaly_eval_job = define_asset_job(
+    name="anomaly_eval",
+    selection=AssetSelection.groups(ANOMALY_EVAL_GROUP),
+    description="Score both spike detectors on synthetic spikes injected into history. Manual only.",
 )
 
 narrative_eval_job = define_asset_job(
@@ -60,9 +76,10 @@ daily_refresh_schedule = ScheduleDefinition(
 
 defs = Definitions(
     assets=[raw_complaints, cfpb_dbt_assets, archive_narratives, narrative_split,
-            narrative_baseline_predictions, narrative_llm_predictions, narrative_eval],
+            narrative_baseline_predictions, narrative_llm_predictions, narrative_eval,
+            anomaly_lag_curve, anomaly_series_scope, anomaly_flags, anomaly_eval],
     asset_checks=[raw_complaints_checks],
-    jobs=[daily_refresh, narrative_eval_job],
+    jobs=[daily_refresh, narrative_eval_job, anomaly_eval_job],
     schedules=[daily_refresh_schedule],
     resources={
         "warehouse": DuckDBWarehouse(db_path=DB_PATH),
