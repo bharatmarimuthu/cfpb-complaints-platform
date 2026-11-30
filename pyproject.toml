@@ -20,6 +20,8 @@ dev = [
     # Phase 6: narrative classifier (Claude) and its TF-IDF baseline.
     "anthropic>=2.14,<3",
     "scikit-learn>=1.5",
+    # Phase 7: STL decomposition for the anomaly baseline (pulls in pandas).
+    "statsmodels>=0.14",
 ]
 
 [build-system]
