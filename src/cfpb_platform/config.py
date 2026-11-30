@@ -20,8 +20,11 @@ class Settings:
     # Safety cap so a runaway day (or a pagination bug) can't pull forever.
     max_records_per_day: int = 100_000
     # Complaints change after they're filed (company responds, status updates),
-    # so each run re-pulls the last N days and upserts any changes.
-    lookback_days: int = 14
+    # so each run re-pulls the last N days and upserts any changes. CFPB also
+    # keeps publishing complaints for a day for about 15 days after it (see the
+    # Phase 7 lag curve). With 14, days froze at 96-98% of their final count;
+    # 21 lets them settle before the last re-pull.
+    lookback_days: int = 21
     # On the very first run (empty warehouse), start pulling from this date.
     backfill_start: date = date(2026, 8, 1)
     # Seconds to wait between API pages, to be polite to a public API.
