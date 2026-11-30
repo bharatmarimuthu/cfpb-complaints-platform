@@ -16,7 +16,7 @@ from cfpb_platform.orchestration.assets import cfpb_dbt_assets, raw_complaints
 from cfpb_platform.orchestration.checks import raw_complaints_checks
 from cfpb_platform.orchestration.definitions import daily_refresh_schedule, defs
 from cfpb_platform.orchestration.resources import (
-    DBT_PROJECT_DIR, CFPBApi, DuckDBWarehouse, dbt_executable,
+    DBT_PROJECT_DIR, CFPBApi, DuckDBWarehouse, KeepAwake, dbt_executable,
 )
 from cfpb_platform.sample_data import generate
 from conftest import FakeSession
@@ -136,6 +136,7 @@ def run_pipeline(path, run_config=None, api=None):
         resources={
             "warehouse": DuckDBWarehouse(db_path=path),
             "cfpb_api": api or FakeCFPBApi(),
+            "keep_awake": KeepAwake(enabled=False),
             "dbt": DbtCliResource(project_dir=str(DBT_PROJECT_DIR), dbt_executable=dbt_executable()),
         },
         run_config=run_config,
@@ -277,3 +278,60 @@ def test_connection_gives_up_on_a_long_lock(tmp_path):
     finally:
         holder.kill()
         holder.wait()
+
+
+# ---------- keep awake ----------
+
+def test_keep_awake_disabled_starts_nothing(monkeypatch):
+    calls = []
+    monkeypatch.setattr("subprocess.Popen", lambda *a, **k: calls.append(a))
+    assert KeepAwake(enabled=False).hold_until_run_ends() is None
+    assert calls == []
+
+
+def test_keep_awake_is_a_no_op_without_caffeinate(monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda _: None)
+    assert KeepAwake().hold_until_run_ends() is None
+
+
+def test_keep_awake_waits_on_the_run_worker(monkeypatch):
+    import cfpb_platform.orchestration.resources as res
+
+    # step (300) -> forkserver (200) -> run worker (100) -> code server (1)
+    tree = {300: (200, "python -c from multiprocessing.forkserver import main"),
+            200: (100, "python -m multiprocessing.forkserver"),
+            100: (1, "python -m dagster api execute_run {...}")}
+    monkeypatch.setattr(res.os, "getpid", lambda: 300)
+    monkeypatch.setattr(res, "_parent_and_command", lambda pid: tree.get(pid))
+    assert res.run_worker_pid() == 100
+
+    started = []
+
+    class FakeProc:
+        pid = 999
+
+    monkeypatch.setattr(res.sys, "platform", "darwin")
+    monkeypatch.setattr(res.shutil, "which", lambda _: "/usr/bin/caffeinate")
+    monkeypatch.setattr(res.subprocess, "Popen", lambda args, **k: started.append(args) or FakeProc())
+    assert KeepAwake().hold_until_run_ends() == 999
+    assert started == [["caffeinate", "-i", "-w", "100"]]
+
+
+def test_run_worker_under_the_code_server(monkeypatch):
+    import cfpb_platform.orchestration.resources as res
+
+    # What the daemon actually launches: step (300) -> run worker (200) -> code server (100)
+    spawn = "python -c from multiprocessing.spawn import spawn_main; spawn_main()"
+    tree = {300: (200, spawn), 200: (100, spawn),
+            100: (1, "dagster api grpc -h 127.0.0.1 -p 4266 -m cfpb_platform")}
+    monkeypatch.setattr(res.os, "getpid", lambda: 300)
+    monkeypatch.setattr(res, "_parent_and_command", lambda pid: tree.get(pid))
+    assert res.run_worker_pid() == 200
+
+
+def test_run_worker_falls_back_to_own_process(monkeypatch):
+    import cfpb_platform.orchestration.resources as res
+
+    monkeypatch.setattr(res.os, "getpid", lambda: 300)
+    monkeypatch.setattr(res, "_parent_and_command", lambda pid: {300: (1, "pytest")}.get(pid))
+    assert res.run_worker_pid() == 300

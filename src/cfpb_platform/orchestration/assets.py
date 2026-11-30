@@ -24,7 +24,7 @@ from dagster import (
 from dagster_dbt import DagsterDbtTranslator, DbtCliResource, DbtProject, dbt_assets
 
 from ..ingest import run_ingest
-from .resources import DBT_PROJECT_DIR, CFPBApi, DuckDBWarehouse
+from .resources import DBT_PROJECT_DIR, CFPBApi, DuckDBWarehouse, KeepAwake
 
 dbt_project = DbtProject(project_dir=DBT_PROJECT_DIR)
 # Under `dagster dev`, re-parse the dbt project on startup so the asset graph
@@ -84,7 +84,10 @@ def raw_complaints(
     config: IngestConfig,
     warehouse: DuckDBWarehouse,
     cfpb_api: CFPBApi,
+    keep_awake: KeepAwake,
 ) -> MaterializeResult:
+    # First step of daily_refresh, so this covers the whole run.
+    keep_awake.hold_until_run_ends(context.log)
     settings = cfpb_api.get_settings(warehouse.db_path)
     start = date.fromisoformat(config.start) if config.start else None
     end = date.fromisoformat(config.end) if config.end else None

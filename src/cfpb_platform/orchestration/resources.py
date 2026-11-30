@@ -6,6 +6,8 @@ in a temporary DuckDB file and a fake API without touching asset code.
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import sys
 import time
 from contextlib import contextmanager
@@ -97,3 +99,64 @@ class CFPBApi(ConfigurableResource):
 
     def get_client(self, settings: Settings) -> CFPBClient:
         return CFPBClient(settings)
+
+
+def _parent_and_command(pid: int) -> tuple[int, str] | None:
+    out = subprocess.run(["ps", "-o", "ppid=,command=", "-p", str(pid)],
+                         capture_output=True, text=True).stdout.strip()
+    if not out:
+        return None
+    ppid, _, command = out.partition(" ")
+    return int(ppid), command
+
+
+def run_worker_pid() -> int:
+    """PID of the process that owns the whole Dagster run.
+
+    Each step runs in its own child process, and the ingest step's retries
+    wait between attempts with no step process alive at all. The run worker
+    (`dagster api execute_run`) lives from the first step to the last, so it's
+    the process to stay awake for. Under the daemon it's the process the code
+    server (`dagster api grpc`) started; launched as a subprocess it's
+    `dagster api execute_run`. Falls back to this process, which is the run
+    itself when the job runs in-process (`dagster asset materialize`, tests).
+    """
+    pid = os.getpid()
+    while pid > 1:
+        info = _parent_and_command(pid)
+        if info is None:
+            break
+        ppid, command = info
+        if "execute_run" in command:
+            return pid
+        parent = _parent_and_command(ppid)
+        if parent is not None and "api grpc" in parent[1]:
+            return pid
+        pid = ppid
+    return os.getpid()
+
+
+class KeepAwake(ConfigurableResource):
+    """Stops the Mac from idle-sleeping until the run finishes.
+
+    The 03:00 refresh runs while nobody is using the machine. A scheduled
+    wake doesn't hold the Mac awake, so it can fall back asleep partway
+    through a 7-minute run. `caffeinate -i -w <pid>` blocks idle sleep until
+    that process exits and then quits by itself, so the Mac sleeps normally
+    once the run is done (or fails). Does nothing where `caffeinate` doesn't
+    exist (Linux CI).
+    """
+
+    enabled: bool = True
+
+    def hold_until_run_ends(self, log=None) -> int | None:
+        """Start caffeinate for the run worker. Returns caffeinate's PID, or None."""
+        if not self.enabled or sys.platform != "darwin" or shutil.which("caffeinate") is None:
+            return None
+        target = run_worker_pid()
+        proc = subprocess.Popen(["caffeinate", "-i", "-w", str(target)],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+        if log is not None:
+            log.info(f"Keeping the Mac awake until process {target} exits (caffeinate pid {proc.pid}).")
+        return proc.pid

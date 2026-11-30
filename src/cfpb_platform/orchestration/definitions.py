@@ -28,7 +28,7 @@ from .narrative_assets import (
     narrative_llm_predictions,
     narrative_split,
 )
-from .resources import CFPBApi, DuckDBWarehouse, dbt_executable, resolve_db_path
+from .resources import CFPBApi, DuckDBWarehouse, KeepAwake, dbt_executable, resolve_db_path
 
 DB_PATH = resolve_db_path()
 # dbt runs as a subprocess and reads the warehouse path from this env var
@@ -67,6 +67,7 @@ defs = Definitions(
     resources={
         "warehouse": DuckDBWarehouse(db_path=DB_PATH),
         "cfpb_api": CFPBApi(),
+        "keep_awake": KeepAwake(),
         "narrative_llm": NarrativeLLM(),
         "dbt": DbtCliResource(project_dir=dbt_project, dbt_executable=dbt_executable()),
     },
