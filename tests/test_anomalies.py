@@ -329,3 +329,17 @@ def test_warn_check_is_quiet_on_first_run_then_warns_on_new_high_flags(tmp_path)
     assert second.success and not ev.passed                 # the run succeeds; the check only warns
     assert ev.severity == dg.AssetCheckSeverity.WARN
     assert ev.metadata["new_high_count"].value >= 1
+
+
+def test_pipeline_with_nothing_in_scope_writes_empty_tables(tmp_path):
+    """60 days of history (the warehouse before the backfill): nothing qualifies, nothing crashes."""
+    from cfpb_platform.anomalies import pipeline
+
+    days = calendar(date(2026, 10, 1), date(2026, 11, 29))
+    con = _fake_warehouse(tmp_path / "w.duckdb", days, {("A", "Card"): np.full(60, 30.0)})
+    pipeline.compute_lag_curve(con)
+    decisions, _ = pipeline.compute_scope(con)
+    assert {d.reason for d in decisions} == {"too_little_history"}
+    summary = pipeline.compute_flags(con, "robust_z", days[-1])
+    assert summary["series_scored"] == 0 and summary["flags"] == 0
+    assert con.execute("SELECT count(*) FROM anomaly.flags").fetchone()[0] == 0

@@ -79,20 +79,24 @@ def ensure(con: duckdb.DuckDBPyConnection) -> None:
     con.execute(STORE_SQL)
 
 
+def _insert(con, sql: str, rows: list[tuple]) -> None:
+    """executemany refuses an empty list; nothing to insert is a normal case (e.g. no flags)."""
+    if rows:
+        con.executemany(sql, rows)
+
+
 def write_lag_curve(con, curve: list[LagPoint], settle_days: int, now: datetime) -> None:
     ensure(con)
     con.execute("DELETE FROM anomaly.lag_curve")
-    if curve:
-        con.executemany("INSERT INTO anomaly.lag_curve VALUES (?, ?, ?, ?, ?, ?)",
-                        [(p.age_days, p.days_observed, p.median_completeness, p.p10_completeness,
-                          settle_days, now) for p in curve])
+    _insert(con, "INSERT INTO anomaly.lag_curve VALUES (?, ?, ?, ?, ?, ?)",
+            [(p.age_days, p.days_observed, p.median_completeness, p.p10_completeness,
+              settle_days, now) for p in curve])
 
 
 def write_scope(con, decisions: list[ScopeDecision], min_mean_per_day: float, now: datetime) -> None:
     ensure(con)
     con.execute("DELETE FROM anomaly.series_scope")
-    con.executemany(
-        "INSERT INTO anomaly.series_scope VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    _insert(con, "INSERT INTO anomaly.series_scope VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [(d.series_id, d.level, d.company, d.product, d.scored, d.reason, d.mean_per_day,
           d.total_complaints, min_mean_per_day, now) for d in decisions])
 
@@ -110,8 +114,7 @@ def write_flags(con, flags: list[Flag], meta: dict[str, tuple[str, str | None, s
     con.execute("BEGIN TRANSACTION")
     try:
         con.execute("CREATE OR REPLACE TEMP TABLE new_flags AS SELECT * FROM anomaly.flags LIMIT 0")
-        con.executemany(
-            "INSERT INTO new_flags VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        _insert(con, "INSERT INTO new_flags VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [(f.series_id, *meta[f.series_id], f.day, f.observed, f.expected, f.z, f.severity,
               method, now) for f in flags])
         new = con.execute("""
@@ -134,8 +137,7 @@ def write_eval(con, rows: list[dict], thresholds: dict[str, float], target_fpr: 
                now: datetime) -> None:
     ensure(con)
     con.execute("DELETE FROM anomaly.eval")
-    con.executemany(
-        "INSERT INTO anomaly.eval VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    _insert(con, "INSERT INTO anomaly.eval VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [(r["method"], thresholds[r["method"]], target_fpr, r["size"], r["duration"], r["bucket"],
           r["recall"], r["precision"], r["fpr"], r["event_recall"], r["injected_days"],
           r["events"], now) for r in rows])
