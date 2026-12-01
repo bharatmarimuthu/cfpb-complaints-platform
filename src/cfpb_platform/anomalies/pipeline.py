@@ -88,10 +88,19 @@ def compute_flags(con, method: str, today: date, settle_days: int | None = None,
 
 
 def run_eval(con, today: date, target_fpr: float = 0.005, seed: int = 7,
-             methods=("robust_z", "stl"), now: datetime | None = None) -> dict:
-    """Synthetic-spike evaluation of both methods on every in-scope series."""
-    decisions = {d.series_id: d for d in store.read_scope(con) if d.scored}
+             methods=("robust_z", "stl"), min_mean_per_day: float | None = None,
+             workers: int = 1, now: datetime | None = None) -> dict:
+    """Synthetic-spike evaluation of both methods on every in-scope series.
+
+    `min_mean_per_day` evaluates a wider scope than the one in force (e.g. 2/day)
+    so the results show where detection stops being useful; by default it uses
+    anomaly.series_scope as is.
+    """
     days, series = load_series(con)
+    if min_mean_per_day is None:
+        decisions = {d.series_id: d for d in store.read_scope(con) if d.scored}
+    else:
+        decisions = {d.series_id: d for d in scope.decide_all(series, min_mean_per_day) if d.scored}
     trunc = truncated_days(con)
     eligible = detect.eligible_mask(days, today, read_settle_days(con), trunc)
     picked = [s for s in series if s.series_id in decisions]
@@ -100,7 +109,8 @@ def run_eval(con, today: date, target_fpr: float = 0.005, seed: int = 7,
 
     rows, thresholds = [], {}
     for m in methods:
-        res = synthetic.evaluate(ys, means, eligible, m, target_fpr=target_fpr, seed=seed)
+        res = synthetic.evaluate(ys, means, eligible, m, target_fpr=target_fpr, seed=seed,
+                                 workers=workers)
         thresholds[m] = res.threshold
         rows += res.rows
     store.write_eval(con, rows, thresholds, target_fpr, now or now_utc())

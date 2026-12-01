@@ -344,3 +344,13 @@ def test_pipeline_with_nothing_in_scope_writes_empty_tables(tmp_path):
     summary = pipeline.compute_flags(con, "robust_z", days[-1])
     assert summary["series_scored"] == 0 and summary["flags"] == 0
     assert con.execute("SELECT count(*) FROM anomaly.flags").fetchone()[0] == 0
+
+
+def test_evaluate_gives_the_same_answer_in_parallel():
+    rng = np.random.default_rng(12)
+    ys = [seasonal_series(weeks=40, rng=rng, scale=s) for s in (0.3, 1.0, 3.0)]
+    eligible = np.ones(len(ys[0]), dtype=bool)
+    kw = dict(target_fpr=0.01, sizes=(2.0,), durations=(1, 3))
+    one = synthetic.evaluate(ys, [25.0, 80.0, 250.0], eligible, "robust_z", **kw)
+    many = synthetic.evaluate(ys, [25.0, 80.0, 250.0], eligible, "robust_z", workers=2, **kw)
+    assert one.rows == many.rows and one.threshold == many.threshold

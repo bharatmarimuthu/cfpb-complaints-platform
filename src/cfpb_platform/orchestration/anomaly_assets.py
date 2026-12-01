@@ -112,6 +112,10 @@ class EvalConfig(Config):
     target_fpr: float = 0.005
     seed: int = 7
     today: str | None = None
+    # Evaluate down to this volume, below the scoring threshold, so the
+    # results show where detection stops being useful. None: the scope in force.
+    min_mean_per_day: float | None = 2.0
+    workers: int = 6
 
 
 @asset(key=["anomaly", "eval"], group_name=EVAL_GROUP,
@@ -122,7 +126,8 @@ def anomaly_eval(context: AssetExecutionContext, config: EvalConfig,
                  warehouse: DuckDBWarehouse) -> MaterializeResult:
     today = date.fromisoformat(config.today) if config.today else date.today()
     with warehouse.get_connection() as con:
-        res = pipeline.run_eval(con, today, config.target_fpr, config.seed)
+        res = pipeline.run_eval(con, today, config.target_fpr, config.seed,
+                                min_mean_per_day=config.min_mean_per_day, workers=config.workers)
     overall = [[r["method"], r["size"], r["duration"], r["recall"], r["precision"], r["fpr"]]
                for r in res["rows"] if r["bucket"] == "all"]
     return MaterializeResult(metadata={
