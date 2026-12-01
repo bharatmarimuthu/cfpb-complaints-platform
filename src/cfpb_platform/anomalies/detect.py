@@ -17,11 +17,13 @@ import numpy as np
 from .baseline import score
 from .series import Series
 
-# Thresholds per method, chosen on the synthetic evaluation so both methods
-# sit at about the same false-positive rate (README Phase 7).
+# Thresholds per method, set from the synthetic evaluation (anomaly_eval,
+# 2026-12-01) so both methods sit at the same false-positive rate on clean
+# days: medium at 0.5%, high at 0.1% (README Phase 7). The two z scales
+# differ (STL scores log counts), so the numbers aren't comparable.
 THRESHOLDS = {
-    "robust_z": {"medium": 4.0, "high": 6.0},
-    "stl": {"medium": 4.0, "high": 6.0},
+    "robust_z": {"medium": 4.6, "high": 7.5},
+    "stl": {"medium": 4.1, "high": 8.9},
 }
 MIN_EXCESS = {"medium": 3, "high": 10}
 

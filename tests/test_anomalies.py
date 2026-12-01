@@ -96,7 +96,7 @@ def test_eligible_mask_drops_unsettled_and_truncated_days():
 
 def test_severity_needs_both_z_and_excess_and_ignores_drops():
     assert detect.severity(200, 100, 10, "robust_z") == "high"
-    assert detect.severity(105, 100, 4.5, "robust_z") == "medium"
+    assert detect.severity(105, 100, 5.0, "robust_z") == "medium"
     assert detect.severity(5, 1, 7, "robust_z") == "medium"   # z is high but only 4 extra
     assert detect.severity(2, 1, 9, "robust_z") is None        # 1 extra complaint: nothing
     assert detect.severity(10, 100, -20, "robust_z") is None   # drops are never flagged
