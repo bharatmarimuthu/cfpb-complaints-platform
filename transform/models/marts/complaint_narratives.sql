@@ -5,7 +5,8 @@
 {{ config(
     materialized='incremental',
     unique_key='complaint_id',
-    incremental_strategy='delete+insert'
+    incremental_strategy='delete+insert',
+    post_hook="{{ delete_removed_complaints() }}"
 ) }}
 
 select

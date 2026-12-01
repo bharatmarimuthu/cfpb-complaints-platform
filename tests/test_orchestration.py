@@ -54,6 +54,7 @@ class FakeCFPBApi(CFPBApi):
     max_records_per_day: int | None = None   # set low to truncate days
     over_report_day: str | None = None       # this day's reported total is off by one
     newest_days_ago: int = 1                 # how old the newest complaint is
+    drop_ids: list[str] = []                 # complaints CFPB has since removed
 
     def get_settings(self, db_path: str) -> Settings:
         s = replace(super().get_settings(db_path), backfill_start=DATA_START,
@@ -65,7 +66,8 @@ class FakeCFPBApi(CFPBApi):
     def get_client(self, settings: Settings) -> CFPBClient:
         by_day = defaultdict(list)
         for rec in generate(self.rows, DATA_START, TODAY - timedelta(days=self.newest_days_ago)):
-            by_day[rec["date_received"][:10]].append(rec)
+            if str(rec["complaint_id"]) not in self.drop_ids:
+                by_day[rec["date_received"][:10]].append(rec)
         session = (OverReportingSession(dict(by_day), self.over_report_day)
                    if self.over_report_day else FakeSession(dict(by_day)))
         return CFPBClient(settings, session=session)
@@ -183,6 +185,28 @@ def test_rerun_is_idempotent(warehouse_path):
     meta = ingest_metadata(second)
     assert meta["inserted"] == 0 and meta["updated"] == 0
     assert meta["total_rows"] == 400
+
+
+def test_removed_complaints_leave_the_marts(warehouse_path):
+    assert run_pipeline(warehouse_path).success
+    con = duckdb.connect(warehouse_path, read_only=True)
+    gone = [r[0] for r in con.execute(
+        "SELECT complaint_id FROM marts.fct_complaints ORDER BY complaint_id LIMIT 2").fetchall()]
+    con.close()
+
+    second = run_pipeline(warehouse_path, api=FakeCFPBApi(drop_ids=gone))
+    assert second.success
+    assert ingest_metadata(second)["removed"] == 2
+    failed = [e for e in second.get_asset_check_evaluations()
+              if not e.passed and e.severity == dg.AssetCheckSeverity.ERROR]
+    assert failed == []                       # incl. the fact-to-raw reconciliation test
+
+    con = duckdb.connect(warehouse_path, read_only=True)
+    raw_n = con.execute("SELECT count(*) FROM raw.complaints").fetchone()[0]
+    fct_ids = {r[0] for r in con.execute("SELECT complaint_id FROM marts.fct_complaints").fetchall()}
+    con.close()
+    assert raw_n == 400                       # kept in raw, marked removed
+    assert len(fct_ids) == 398 and not fct_ids & set(gone)
 
 
 def test_explicit_window_from_run_config(warehouse_path):

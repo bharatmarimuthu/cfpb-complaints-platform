@@ -109,6 +109,7 @@ def raw_complaints(
             "fetched": summary["fetched"],
             "inserted": summary["inserted"],
             "updated": summary["updated"],
+            "removed": summary["removed"],
             "truncated_days": summary["truncated_days"],
             "total_rows": MetadataValue.int(total_rows),
         }

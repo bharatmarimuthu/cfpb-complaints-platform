@@ -5,7 +5,8 @@
     materialized='incremental',
     unique_key='complaint_id',
     incremental_strategy='delete+insert',
-    on_schema_change='fail'
+    on_schema_change='fail',
+    post_hook="{{ delete_removed_complaints() }}"
 ) }}
 
 with complaints as (

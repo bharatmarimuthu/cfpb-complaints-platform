@@ -85,3 +85,57 @@ def test_records_without_id_are_skipped(con):
     bad = make_complaint(1, "2026-10-01")
     bad.pop("complaint_id")
     assert warehouse.upsert_complaints(con, [bad]) == (0, 0)
+
+
+# ---------- removals ----------
+
+def removed_ids(con):
+    return {r[0] for r in con.execute(
+        "SELECT complaint_id FROM raw.complaints WHERE removed_at IS NOT NULL").fetchall()}
+
+
+def test_complete_repull_marks_missing_complaints_removed(con, settings, make_client):
+    client, _ = make_client(DAYS)
+    run_ingest(con, client, settings, today=date(2026, 10, 3))
+    # CFPB drops complaint 5 from Oct 3.
+    later = {**DAYS, "2026-10-03": [r for r in DAYS["2026-10-03"] if r["complaint_id"] != "5"]}
+    client2, _ = make_client(later)
+    summary = run_ingest(con, client2, settings, start=date(2026, 10, 1), end=date(2026, 10, 3))
+    assert summary["removed"] == 1
+    assert removed_ids(con) == {"5"}
+    assert count(con) == 7          # kept in raw, just marked
+    logged = con.execute("SELECT removed FROM meta.ingest_day_log WHERE run_id = ? AND day = '2026-10-03'",
+                         [summary["run_id"]]).fetchone()[0]
+    assert logged == 1
+
+
+def test_removed_complaint_that_comes_back_is_restored(con, settings, make_client):
+    client, _ = make_client(DAYS)
+    run_ingest(con, client, settings, today=date(2026, 10, 3))
+    later = {**DAYS, "2026-10-03": DAYS["2026-10-03"][:-1]}
+    run_ingest(con, make_client(later)[0], settings, start=date(2026, 10, 3), end=date(2026, 10, 3))
+    assert removed_ids(con) == {"7"}
+    back = run_ingest(con, make_client(DAYS)[0], settings, start=date(2026, 10, 3), end=date(2026, 10, 3))
+    assert removed_ids(con) == set()
+    assert back["updated"] == 1 and back["inserted"] == 0
+
+
+def test_truncated_pull_never_marks_removals(con, settings, make_client):
+    big = {"2026-10-01": [make_complaint(i, "2026-10-01") for i in range(1, 13)]}  # cap is 9
+    client, _ = make_client(big)
+    run_ingest(con, client, settings, start=date(2026, 10, 1), end=date(2026, 10, 1))
+    assert removed_ids(con) == set()      # the 3 not fetched aren't stored; nothing to mark
+    shrunk = {"2026-10-01": big["2026-10-01"][:11]}
+    run_ingest(con, make_client(shrunk)[0], settings, start=date(2026, 10, 1), end=date(2026, 10, 1))
+    assert removed_ids(con) == set()      # still truncated: not trusted to say what's missing
+
+
+def test_mass_removal_is_refused(con):
+    from cfpb_platform import warehouse
+
+    recs = [make_complaint(i, "2026-10-01") for i in range(1, 101)]
+    warehouse.upsert_complaints(con, recs)
+    with pytest.raises(warehouse.RemovalGuardError):
+        warehouse.mark_removed(con, date(2026, 10, 1), [str(i) for i in range(1, 41)])
+    assert removed_ids(con) == set()
+    assert warehouse.mark_removed(con, date(2026, 10, 1), [str(i) for i in range(1, 91)]) == 10

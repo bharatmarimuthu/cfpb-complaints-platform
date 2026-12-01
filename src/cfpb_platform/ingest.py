@@ -5,6 +5,9 @@ How the load window is chosen:
 - Later runs: from (last successfully loaded day - lookback_days) to today.
   The lookback re-pulls recent days because complaints get updated after
   they're filed; the upsert only rewrites rows whose content changed.
+- A complete pull of a day (not truncated, count matches the API's total)
+  also marks stored complaints for that day that the API no longer returns
+  as removed (raw.complaints.removed_at). CFPB does remove complaints.
 
 Run it:
     python -m cfpb_platform.ingest                      # incremental
@@ -24,6 +27,12 @@ from .client import CFPBClient
 from .config import Settings
 
 log = logging.getLogger(__name__)
+
+
+def is_complete(day) -> bool:
+    """A pull we trust to say what's NOT there: not truncated, and the count the API reported."""
+    return (not day.truncated and day.reported_total is not None
+            and len(day.records) == day.reported_total)
 
 
 def plan_window(con: duckdb.DuckDBPyConnection, settings: Settings, today: date) -> tuple[date, date]:
@@ -57,21 +66,30 @@ def run_ingest(
     )
     log.info("run %s: loading %s to %s", run_id[:8], start, end)
 
-    totals = {"fetched": 0, "inserted": 0, "updated": 0, "truncated_days": 0}
+    totals = {"fetched": 0, "inserted": 0, "updated": 0, "removed": 0, "truncated_days": 0}
     try:
         for day in client.iter_days(start, end):
             ins, upd = warehouse.upsert_complaints(con, day.records)
+            removed = 0
+            if is_complete(day):
+                try:
+                    removed = warehouse.mark_removed(
+                        con, day.day, [str(r.get("complaint_id")) for r in day.records])
+                except warehouse.RemovalGuardError as e:
+                    log.warning("%s", e)
             con.execute(
-                "INSERT INTO meta.ingest_day_log VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO meta.ingest_day_log (run_id, day, fetched, reported_total, inserted, "
+                "updated, truncated, loaded_at, removed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [run_id, day.day, len(day.records), day.reported_total, ins, upd,
-                 day.truncated, warehouse.now_utc()],
+                 day.truncated, warehouse.now_utc(), removed],
             )
+            totals["removed"] += removed
             totals["fetched"] += len(day.records)
             totals["inserted"] += ins
             totals["updated"] += upd
             totals["truncated_days"] += int(day.truncated)
-            log.info("%s: fetched=%d inserted=%d updated=%d%s", day.day, len(day.records),
-                     ins, upd, " TRUNCATED" if day.truncated else "")
+            log.info("%s: fetched=%d inserted=%d updated=%d removed=%d%s", day.day,
+                     len(day.records), ins, upd, removed, " TRUNCATED" if day.truncated else "")
     except Exception as e:
         con.execute(
             "UPDATE meta.ingest_runs SET status='failed', finished_at=?, error=?, "

@@ -2,7 +2,10 @@
 -- No business logic here, just types, trimming, and NULL normalization.
 
 with source as (
+    -- Complaints CFPB has since removed from the public data are kept in raw
+    -- (marked removed_at) but leave the warehouse here.
     select * from {{ source('raw', 'complaints') }}
+    where removed_at is null
 ),
 
 extracted as (

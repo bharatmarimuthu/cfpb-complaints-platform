@@ -239,7 +239,8 @@ def _fake_warehouse(path, days, series_counts, truncated=()):
     con.executemany("INSERT INTO marts.fct_complaints VALUES (?, ?, ?, ?)", rows)
     con.execute("INSERT INTO meta.ingest_runs (run_id, started_at, status) VALUES ('r1', now(), 'success')")
     for d in truncated:
-        con.execute("INSERT INTO meta.ingest_day_log VALUES ('r1', ?, 0, 0, 0, 0, true, now())", [d])
+        con.execute("INSERT INTO meta.ingest_day_log (run_id, day, fetched, reported_total, inserted, "
+                    "updated, truncated, loaded_at) VALUES ('r1', ?, 0, 0, 0, 0, true, now())", [d])
     return con
 
 
