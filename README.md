@@ -16,7 +16,7 @@ An end-to-end data platform built on the [CFPB Consumer Complaint Database](http
 | 4 | Data quality gates that block bad loads | ✅ |
 | 5 | CI/CD with GitHub Actions | ✅ |
 | 6 | LLM narrative classification + PII flagging, evaluated against labeled data | ✅ |
-| 7 | Complaint-volume anomaly detection | ⬜ |
+| 7 | Complaint-volume anomaly detection | ✅ |
 | 8 | Dashboard (pipeline health + complaint trends) | ⬜ |
 
 ## Quickstart
@@ -26,7 +26,7 @@ python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 
-pytest                              # 42 offline tests (incl. end-to-end Dagster runs)
+pytest                              # 77 offline tests (incl. end-to-end Dagster runs)
 
 # Load one week to try it out
 python -m cfpb_platform.ingest --start 2026-10-01 --end 2026-10-07
@@ -221,7 +221,7 @@ Three Dagster asset checks on `raw/complaints` run after every load and before d
 
 | Job | Steps |
 |---|---|
-| `pytest (Python 3.10, 3.12)` | `dagster definitions validate`, then all 42 tests, including the Dagster end-to-end and quality-gate runs against the fake API |
+| `pytest (Python 3.10, 3.12)` | `dagster definitions validate`, then all 77 tests, including the Dagster end-to-end and quality-gate runs against the fake API |
 | `dbt build on synthetic data` | load 5,000 synthetic complaints → `dbt build` → reload the same IDs with changed content → `dbt build` again |
 
 ### Design decisions
@@ -309,3 +309,131 @@ dagster asset materialize -m cfpb_platform.orchestration.definitions --select ml
 9. **Offline tests.** The tests and CI use a keyword classifier in place of Claude, and a fake client to check the exact request (cached system prompt, enum schema, fallback) and response handling (parsing, refusals, pricing). No test calls the API.
 10. **Prompt changes are tuned on training data, not on the test set.** The v2 hint came from an error pattern on the test split, but whether it worked was decided on a separate validation sample drawn from training data. The test split was then scored once with the winning prompt. v1's test scores stay in the table, so the improvement can be checked.
 11. **The archive may be a sample.** July 2026 has exactly 10,002 narratives (1.5% of complaints), and credit reporting, the largest product overall, has only 463 of them. Results describe this archive, not all complaints.
+
+## Phase 7: Spike detection on daily complaint volume
+
+The question: on which days did a company, a product or the whole database get unusually many complaints? Data: 12 months of complaints (2025-10-01 → 2026-11-30, 8.4M rows), counted per day for every company × product pair, plus a rollup per product and one for the total.
+
+```
+raw/complaints -> anomaly/lag_curve -> anomaly/series_scope -> anomaly/flags      (daily_refresh)
+                                                            -> anomaly/eval       (manual anomaly_eval job)
+```
+
+| Asset | What it does |
+|---|---|
+| `anomaly/lag_curve` | How complete a day's count is at each age, from the totals every run records (`anomaly.lag_curve`) |
+| `anomaly/series_scope` | Which series get scored, and the reason for each one that doesn't (`anomaly.series_scope`) |
+| `anomaly/flags` | Scores each settled day and writes spike flags with severity (`anomaly.flags`) |
+| `anomaly/eval` | Injects synthetic spikes and measures each method's recall at a fixed false-positive rate (`anomaly.eval`) |
+
+The check `no_new_high_severity_anomalies` on `anomaly/flags` warns when a run adds high-severity flags. It never fails the run, because a spike is news, not a broken load.
+
+### Step 1: wait for each day to settle
+
+CFPB keeps adding complaints to a day for about two weeks after it ends, so the newest days always look low. Every daily run re-pulls recent days and records the API's total for each one, so each day is seen at several ages. Completeness at age *k* is the count seen at age *k* divided by the count seen at the oldest age.
+
+| Age (days) | 3 | 5 | 7 | 10 | 13 | 14 | 15 | 16 | 17+ |
+|---|---|---|---|---|---|---|---|---|---|
+| Median completeness | 0.61 | 0.59 | 0.74 | 0.83 | 0.87 | 0.91 | 0.99 | 1.00 | 1.00 |
+| Days observed | 1 | 3 | 6 | 9 | 12 | 11 | 12 | 5 | 3 |
+
+A day is scored only once it is **15 days old**. The rule picks the first age where every well-measured age (at least 3 days observed) has median completeness ≥ 0.95, clamped to 7–28 days. There isn't enough history yet for that, so it falls back to 15; the curve will settle the number by itself as more runs are logged. Correcting recent days for the lag (nowcasting) was left out of scope.
+
+The same curve changed Phase 1: the daily re-pull went from 14 to 21 days, because with 14 a day stopped being updated at 96–98% of its final count.
+
+### Step 2: choose what to score
+
+Only company × product series averaging **at least 5 complaints a day** over the last 6 months are scored, plus the product and total rollups. A series also needs 84 days of history and at least one complaint in the last 28 days. That gives 84 company × product series, 11 products and the total. Every series that is left out is listed in `anomaly.series_scope` with its reason.
+
+| Min complaints/day | Company × product series scored | Share of all complaints | Share without the 3 credit bureaus |
+|---|---|---|---|
+| 1 | 311 | 97.6% | 79.7% |
+| 2 | 189 | 96.6% | 71.4% |
+| 3 | 141 | 96.0% | 65.8% |
+| **5** | **84** | **94.7%** | **55.9%** |
+| 10 | 44 | 93.2% | 42.6% |
+| 20 | 21 | 91.3% | 30.3% |
+
+The three bureaus file most complaints, so the last column is the fairer view of coverage. The cutoff of 5 comes from the evaluation below: it is the lowest volume where a tripled day is caught more often than not.
+
+### Step 3: score each day against its own history
+
+Two baselines, both one step ahead (a day's expected value uses only earlier days):
+
+- **`robust_z` (used):** expected = median of the same weekday over the previous 8 weeks. Scale = 1.4826 × MAD of those values, floored at √expected, the Poisson noise. Without the floor a quiet series with MAD 0 would score a jump from 2 to 4 as infinite.
+- **`stl`:** a robust STL decomposition of log counts over the previous 84 days, forecasting the next day from the trend and the weekly pattern. Its z is on the log scale.
+
+Only spikes are flagged, never drops. Severity needs both a z-score and a minimum excess, so a quiet series can't raise a high flag on a handful of extra complaints:
+
+| Severity | `robust_z` | `stl` | Extra complaints |
+|---|---|---|---|
+| medium | z ≥ 4.6 | z ≥ 4.1 | ≥ 3 |
+| high | z ≥ 7.5 | z ≥ 8.9 | ≥ 10 |
+
+### Evaluation: synthetic spikes
+
+Real spikes have no labels, so the `anomaly_eval` job makes some. Into the settled history of every series averaging at least 2 a day (about 200 series), it injects spikes of ×1.5, ×2, ×3 and ×5 the day's normal level, lasting 1, 3 or 7 days and spaced 91 days apart. Each method's threshold is set to give the same false-positive rate on the days without an injection, and the methods are compared on recall. The thresholds above come from this: medium at a 0.5% false-positive rate, high at 0.1%.
+
+At a 0.5% false-positive rate:
+
+| Injected spike | `robust_z` recall | `stl` recall | `robust_z` precision |
+|---|---|---|---|
+| ×2, 1 day | 0.18 | 0.11 | 0.26 |
+| ×3, 1 day | 0.52 | 0.21 | 0.51 |
+| ×5, 1 day | 0.83 | 0.36 | 0.63 |
+| ×3, 3 days | 0.50 (event 0.77) | 0.19 (event 0.26) | 0.77 |
+| ×3, 7 days | 0.51 (event 0.92) | 0.10 (event 0.28) | 0.90 |
+
+*Event recall: the share of injected spikes with at least one day flagged.*
+
+×3 for 1 day, by series volume:
+
+| Complaints/day | 2–5 | 5–20 | 20–100 | 100–1,000 | 1,000+ |
+|---|---|---|---|---|---|
+| `robust_z` recall | 0.29 | 0.67 | 0.92 | 1.00 | 1.00 |
+| `stl` recall | 0.00 | 0.22 | 0.86 | 1.00 | 1.00 |
+
+At the high threshold (0.1% false positives), `robust_z` catches 0.21 of ×3 one-day spikes and 0.64 of ×5 ones, with precision 0.67 and 0.86.
+
+**What the numbers say.**
+- **`robust_z` wins at every size and duration.** STL keeps up only above about 20 complaints a day. On longer spikes it gets worse, because the spike leaks into its trend and raises the expected value.
+- **Volume decides what can be detected.** Below 5 a day, a tripled day is caught less than a third of the time, which is why scoring starts at 5.
+- **Precision is a lower bound.** "False positives" are flags on days with no injection, and some of those days hold real spikes.
+
+### What it found
+
+185 flags (38 high) on 57 series, from 2025-10 to 2026-11. The biggest events, each checked against the CFPB API's count for that day:
+
+| Series | Dates | Flagged days (high) | Max z | Complaints vs expected |
+|---|---|---|---|---|
+| Experian, credit reporting | 2026-10-08 → 10-28 | 19 (11) | 31.9 | ×1.46 |
+| CBC Companies, credit reporting | 2026-01-20 → 02-03 | 12 (9) | 13.2 | ×2.99 |
+| All complaints | 2026-10-17 → 10-20 | 2 (1) | 14.6 | ×1.17 |
+| Bread Financial, debt collection | 2026-06-07 | 1 (1) | 13.0 | 23 vs 3 |
+| CL Holdings, debt collection | 2026-02-02 | 1 (1) | 10.8 | ×2.5 |
+| All complaints, credit reporting and all three bureaus | 2025-11-15 | 1 each | 8.5–8.8 | ×1.39 |
+
+- **Experian, October 2026:** a real step up from about 8k to 10–12k complaints a day, and its share of all complaints went from 0.29 to 0.37. It is flagged for three weeks, until the 8-week median catches up. A level shift always produces a run of flags like this.
+- **CBC Companies, January 2026:** a level shift from 50–115 a day to 250–390 on weekdays, lasting into February.
+- **2025-11-15:** a Saturday when the total, credit reporting, all three bureaus and LexisNexis spiked together (11.4k complaints against 8.2k expected). It isn't a holiday, and it looks system-wide.
+- **The counts match the API.** 13 probes on these events matched exactly, except one that was off by a single complaint. The spikes are in CFPB's data, not artifacts of the load.
+
+### Running it
+
+The three scoring assets run in `daily_refresh`. The evaluation is a separate manual job (about 7 minutes with 6 workers):
+
+```bash
+dagster job execute -m cfpb_platform.orchestration.definitions -j anomaly_eval
+```
+
+Its config takes `target_fpr` (default 0.005), `min_mean_per_day` (default 2) and `workers`. To change it from the CLI, pass a YAML file with `--config`; `job execute` has no `--config-json`.
+
+### Design decisions
+
+1. **No Poisson model per series.** Big series are overdispersed: their day-to-day variance is far above the mean, so a Poisson test would flag most days. On tiny series a "significant" result is 2 complaints instead of 0, which says nothing about a company. A volume cutoff plus a robust baseline handles both.
+2. **One step ahead, never looking back.** Each day is scored only against earlier days, so a flag means the same thing on the day it is raised as it does later.
+3. **Spikes only.** A drop in complaints is usually a reporting gap, not news, and the lag already makes recent days look low.
+4. **Methods compared at the same false-positive rate.** The two z-scores are on different scales (STL works on log counts), so a shared threshold would be unfair. Each method gets the threshold that gives 0.5% false positives, and then recall decides.
+5. **Flags survive reruns.** `anomaly.flags` is rebuilt on every run, but `first_flagged_at` is kept for flags that already existed, so the warning check fires only on new high-severity flags and stays quiet on the first run.
+6. **Removed complaints are marked, not deleted.** CFPB sometimes withdraws complaints after publishing them. Before this phase they stayed in the warehouse, which made 2026-10-06 and 10-07 look like Experian spikes (11.3k and 11.8k in the warehouse against 8.4k in the API). Now, when a day's pull is complete (not truncated, and the fetched count equals the API's total), complaints missing from it get `removed_at` set. Raw keeps every record, a complaint that comes back is restored, and `stg_complaints` filters removed ones out. A guard refuses to mark more than 20% of a day (and more than 50 rows), so an API glitch can't wipe a day. A one-time re-pull of 2026-10-01 → 11-08 marked 29,992 complaints and removed the false Experian flags.
+7. **Tested offline.** `tests/test_anomalies.py` covers both baselines, the lag rule, the scope rules, severity, the synthetic injection and a parallel-determinism check. `tests/test_orchestration.py` checks that removed complaints leave the marts.
