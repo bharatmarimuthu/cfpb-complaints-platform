@@ -5,7 +5,9 @@
 - anomaly.flags: spike flags. Rewritten each run, but first_flagged_at
   survives, so "new since the last run" is a plain filter (Phase 8 and the
   WARN check both use it).
-- anomaly.eval: synthetic-spike results per method, size, duration, volume bucket
+- anomaly.eval: synthetic-spike results per method, size, duration, volume bucket.
+  Keeps the latest run for each target false-positive rate, so the medium
+  (0.5%) and high (0.1%) calibrations sit side by side.
 """
 from __future__ import annotations
 
@@ -135,10 +137,44 @@ def write_flags(con, flags: list[Flag], meta: dict[str, tuple[str, str | None, s
 
 def write_eval(con, rows: list[dict], thresholds: dict[str, float], target_fpr: float,
                now: datetime) -> None:
+    """Replace the results for this target_fpr only; runs at other rates are kept."""
     ensure(con)
-    con.execute("DELETE FROM anomaly.eval")
+    con.execute("DELETE FROM anomaly.eval WHERE target_fpr = ?", [target_fpr])
     _insert(con, "INSERT INTO anomaly.eval VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [(r["method"], thresholds[r["method"]], target_fpr, r["size"], r["duration"], r["bucket"],
           r["recall"], r["precision"], r["fpr"], r["event_recall"], r["injected_days"],
           r["events"], now) for r in rows])
 
+
+
+def import_eval_csv(con, path: str) -> int:
+    """Load an eval run saved as CSV (logs/eval/*.csv) into anomaly.eval,
+    replacing any run at the same target_fpr. Returns the rows loaded."""
+    ensure(con)
+    con.execute("BEGIN TRANSACTION")
+    try:
+        con.execute("CREATE OR REPLACE TEMP TABLE eval_csv AS "
+                    "SELECT * FROM read_csv(?, header = true, columns = {"
+                    "'method': 'VARCHAR', 'threshold': 'DOUBLE', 'target_fpr': 'DOUBLE', "
+                    "'size': 'DOUBLE', 'duration': 'INTEGER', 'bucket': 'VARCHAR', "
+                    "'recall': 'DOUBLE', 'precision': 'DOUBLE', 'fpr': 'DOUBLE', "
+                    "'event_recall': 'DOUBLE', 'injected_days': 'INTEGER', 'events': 'INTEGER', "
+                    "'evaluated_at': 'TIMESTAMP'})", [path])
+        con.execute("DELETE FROM anomaly.eval WHERE target_fpr IN (SELECT DISTINCT target_fpr FROM eval_csv)")
+        con.execute("INSERT INTO anomaly.eval SELECT * FROM eval_csv")
+        n = con.execute("SELECT count(*) FROM eval_csv").fetchone()[0]
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+    return int(n)
+
+
+if __name__ == "__main__":
+    # One-off: python -m cfpb_platform.anomalies.store data/warehouse.duckdb logs/eval/x.csv
+    import sys
+
+    db, *csvs = sys.argv[1:]
+    with duckdb.connect(db) as c:
+        for f in csvs:
+            print(f"{f}: {import_eval_csv(c, f)} rows")

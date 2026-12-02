@@ -354,3 +354,35 @@ def test_evaluate_gives_the_same_answer_in_parallel():
     one = synthetic.evaluate(ys, [25.0, 80.0, 250.0], eligible, "robust_z", **kw)
     many = synthetic.evaluate(ys, [25.0, 80.0, 250.0], eligible, "robust_z", workers=2, **kw)
     assert one.rows == many.rows and one.threshold == many.threshold
+
+
+def test_eval_keeps_one_run_per_target_fpr(tmp_path):
+    import csv
+    from datetime import datetime
+
+    import duckdb
+
+    from cfpb_platform.anomalies import store
+
+    row = {"method": "robust_z", "size": 3.0, "duration": 1, "bucket": "all", "recall": 0.5,
+           "precision": 0.5, "fpr": 0.005, "event_recall": 0.5, "injected_days": 10, "events": 10}
+    con = duckdb.connect(str(tmp_path / "w.duckdb"))
+    store.write_eval(con, [row], {"robust_z": 4.6}, 0.005, datetime(2026, 12, 1))
+    store.write_eval(con, [row], {"robust_z": 7.5}, 0.001, datetime(2026, 12, 1))
+    store.write_eval(con, [row, row], {"robust_z": 7.6}, 0.001, datetime(2026, 12, 2))
+    assert con.execute("SELECT target_fpr, count(*), max(threshold) FROM anomaly.eval "
+                       "GROUP BY 1 ORDER BY 1").fetchall() == [(0.001, 2, 7.6), (0.005, 1, 4.6)]
+
+    # A saved CSV replaces only its own rate.
+    path = tmp_path / "eval.csv"
+    cols = ["method", "threshold", "target_fpr", "size", "duration", "bucket", "recall",
+            "precision", "fpr", "event_recall", "injected_days", "events", "evaluated_at"]
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(cols)
+        for b in ("all", "5-20/day", "20-100/day"):
+            w.writerow([row["method"], 4.575, 0.005, 3.0, 1, b, 0.52, 0.51, 0.005, 0.52, 10, 10,
+                        "2026-12-01 21:21:57"])
+    assert store.import_eval_csv(con, str(path)) == 3
+    assert con.execute("SELECT target_fpr, count(*), max(threshold) FROM anomaly.eval "
+                       "GROUP BY 1 ORDER BY 1").fetchall() == [(0.001, 2, 7.6), (0.005, 3, 4.575)]
