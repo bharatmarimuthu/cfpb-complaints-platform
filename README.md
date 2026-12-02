@@ -312,7 +312,7 @@ dagster asset materialize -m cfpb_platform.orchestration.definitions --select ml
 
 ## Phase 7: Spike detection on daily complaint volume
 
-The question: on which days did a company, a product or the whole database get unusually many complaints? Data: 12 months of complaints (2025-10-01 → 2026-11-30, 8.4M rows), counted per day for every company × product pair, plus a rollup per product and one for the total.
+The question: on which days did a company, a product or the whole database get unusually many complaints? Data: 14 months of complaints (2025-10-01 → 2026-11-30, 8.4M rows), counted per day for every company × product pair, plus a rollup per product and one for the total.
 
 ```
 raw/complaints -> anomaly/lag_curve -> anomaly/series_scope -> anomaly/flags      (daily_refresh)
