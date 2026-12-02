@@ -44,9 +44,11 @@ m4.metric("Settle days", settle,
 # ---------- filters + table ----------
 f1, f2 = st.columns([1, 2])
 sev = f1.multiselect("Severity", ["High", "Medium"], default=["High", "Medium"])
-LEVELS = {"All levels": None, "Company × product": "company_product", "Product": "product",
-          "Total": "total"}
-level = f2.segmented_control("Level", list(LEVELS), default="All levels") or "All levels"
+# Short labels so all four fit on a phone.
+LEVELS = {"All": None, "Company": "company_product", "Product": "product", "Total": "total"}
+level = f2.segmented_control("Level", list(LEVELS), default="All",
+                             help="Company: one company's complaints about one product. Product: "
+                                  "all companies for a product. Total: every complaint.") or "All"
 shown = flags[flags.Severity.isin(sev)]
 if LEVELS[level]:
     shown = shown[shown.level == LEVELS[level]]
