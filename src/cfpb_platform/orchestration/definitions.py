@@ -2,7 +2,8 @@
 
 One job, `daily_refresh`, materializes everything: ingestion first, then the
 blocking quality checks on the raw load, then the dbt seed and models in
-dependency order, then the Phase 7 spike detection. A schedule runs it every
+dependency order, then the Phase 7 spike detection, then the Phase 8
+dashboard export. A schedule runs it every
 morning. `narrative_eval` and `anomaly_eval` are manual-only jobs.
 """
 from __future__ import annotations
@@ -25,6 +26,7 @@ from .anomaly_assets import (
     anomaly_lag_curve,
     anomaly_series_scope,
 )
+from .dashboard_assets import dashboard_export
 from .assets import cfpb_dbt_assets, dbt_project, raw_complaints
 from .checks import raw_complaints_checks
 from .narrative_assets import (
@@ -77,7 +79,8 @@ daily_refresh_schedule = ScheduleDefinition(
 defs = Definitions(
     assets=[raw_complaints, cfpb_dbt_assets, archive_narratives, narrative_split,
             narrative_baseline_predictions, narrative_llm_predictions, narrative_eval,
-            anomaly_lag_curve, anomaly_series_scope, anomaly_flags, anomaly_eval],
+            anomaly_lag_curve, anomaly_series_scope, anomaly_flags, anomaly_eval,
+            dashboard_export],
     asset_checks=[raw_complaints_checks],
     jobs=[daily_refresh, narrative_eval_job, anomaly_eval_job],
     schedules=[daily_refresh_schedule],
