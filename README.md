@@ -4,7 +4,7 @@
 
 An end-to-end data platform built on the [CFPB Consumer Complaint Database](https://www.consumerfinance.gov/data-research/consumer-complaints/), a public dataset of complaints about U.S. banks and financial companies. The structured fields are updated daily. Free-text consumer narratives stopped being published on 2026-08-14; Phase 6 uses CFPB's archived copies of them.
 
-**Stack:** Python · DuckDB · dbt · Dagster · GitHub Actions · Claude API + scikit-learn · (Streamlit dashboard coming in a later phase)
+**Stack:** Python · DuckDB · dbt · Dagster · GitHub Actions · Claude API + scikit-learn · Streamlit + Altair
 
 ## Roadmap
 
@@ -17,7 +17,7 @@ An end-to-end data platform built on the [CFPB Consumer Complaint Database](http
 | 5 | CI/CD with GitHub Actions | ✅ |
 | 6 | LLM narrative classification + PII flagging, evaluated against labeled data | ✅ |
 | 7 | Complaint-volume anomaly detection | ✅ |
-| 8 | Dashboard (pipeline health + complaint trends) | ⬜ |
+| 8 | Public dashboard: pipeline health, trends, anomalies, classifier ([live](https://cfpb-complaints-platform.streamlit.app/)) | ✅ |
 
 ## Quickstart
 
@@ -26,7 +26,7 @@ python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 
-pytest                              # 77 offline tests (incl. end-to-end Dagster runs)
+pytest                              # 109 offline tests (incl. end-to-end Dagster runs)
 
 # Load one week to try it out
 python -m cfpb_platform.ingest --start 2026-10-01 --end 2026-10-07
@@ -221,7 +221,7 @@ Three Dagster asset checks on `raw/complaints` run after every load and before d
 
 | Job | Steps |
 |---|---|
-| `pytest (Python 3.10, 3.12)` | `dagster definitions validate`, then all 77 tests, including the Dagster end-to-end and quality-gate runs against the fake API |
+| `pytest (Python 3.10, 3.12)` | `dagster definitions validate`, then all 109 tests (one, needing the real warehouse, is skipped), including the Dagster end-to-end and quality-gate runs against the fake API |
 | `dbt build on synthetic data` | load 5,000 synthetic complaints → `dbt build` → reload the same IDs with changed content → `dbt build` again |
 
 ### Design decisions
@@ -437,3 +437,56 @@ Its config takes `target_fpr` (default 0.005), `min_mean_per_day` (default 2) an
 5. **Flags survive reruns.** `anomaly.flags` is rebuilt on every run, but `first_flagged_at` is kept for flags that already existed, so the warning check fires only on new high-severity flags and stays quiet on the first run.
 6. **Removed complaints are marked, not deleted.** CFPB sometimes withdraws complaints after publishing them. Before this phase they stayed in the warehouse, which made 2026-10-06 and 10-07 look like Experian spikes (11.3k and 11.8k in the warehouse against 8.4k in the API). Now, when a day's pull is complete (not truncated, and the fetched count equals the API's total), complaints missing from it get `removed_at` set. Raw keeps every record, a complaint that comes back is restored, and `stg_complaints` filters removed ones out. A guard refuses to mark more than 20% of a day (and more than 50 rows), so an API glitch can't wipe a day. A one-time re-pull of 2026-10-01 → 11-08 marked 29,992 complaints and removed the false Experian flags.
 7. **Tested offline.** `tests/test_anomalies.py` covers both baselines, the lag rule, the scope rules, severity, the synthetic injection and a parallel-determinism check. `tests/test_orchestration.py` checks that removed complaints leave the marts.
+
+## Phase 8: Public dashboard
+
+**Live:** https://cfpb-complaints-platform.streamlit.app/ (Streamlit Community Cloud; if it has been idle it shows a wake-up button and takes about 30 seconds to start)
+
+![Dashboard overview](docs/dashboard-overview.png)
+
+Six read-only pages, refreshed once a day after `daily_refresh`:
+
+| Page | What it shows |
+|---|---|
+| Overview | What the project does, the data flow, one line per phase |
+| Pipeline health | Run durations, fetched vs reported per day, every check result per run, complaints CFPB removed (the Experian October 2026 story) |
+| Complaint trends | Daily volume, top companies, company responses and timeliness, states |
+| Anomalies | All 185 flags, filterable; any series' observed vs expected count with flags marked and the newest 15 days shaded as still arriving |
+| Anomaly evaluation | robust z vs STL recall at both calibrated false-positive rates, recall by volume, the lag curve, coverage |
+| Narrative classifier | Baseline vs Claude v1 vs v2, F1 by product, confusion matrices, the debt-collection prompt change, and a browser over 996 test narratives |
+
+![Dashboard walkthrough](docs/dashboard-walkthrough.gif)
+
+### How the data gets there
+
+```
+daily_refresh: ... -> anomaly/flags -> dashboard/export -> dashboard/publish -> GitHub Release "dashboard-data"
+                                                                                        |
+                                                   Streamlit app (dashboard/app.py) <---+  downloads once an hour
+```
+
+| Asset | What it does |
+|---|---|
+| `dashboard/export` | Reads the warehouse read-only and writes 17 Parquet tables, `manifest.json` (schema version, data as-of time, row counts, sha256) and `dashboard.zip` (about 0.9 MB) to `data/dashboard/current` |
+| `dashboard/publish` | Uploads `dashboard.zip` and `manifest.json` to the `dashboard-data` release with `gh release upload --clobber`; its check `dashboard_published` warns, never fails |
+
+The app (`dashboard/`, with its own `requirements.txt`) downloads the zip, checks the schema version and every table's row count, and caches it for an hour. If anything goes wrong it shows a small sample bundled with the app (`dashboard/snapshot/dashboard.zip`), under a banner that says why.
+
+### Running it
+
+```bash
+streamlit run dashboard/app.py                                        # live data from the release
+DASHBOARD_DATA=snapshot streamlit run dashboard/app.py                # the bundled sample, offline
+DASHBOARD_DATA=data/dashboard/current/dashboard.zip streamlit run dashboard/app.py   # a local export
+python -m cfpb_platform.dashboard.export --snapshot                   # refresh the bundled sample
+```
+
+### Design decisions
+
+1. **The app never opens the warehouse.** DuckDB allows one writer, and the warehouse lives on a laptop. A daily export of pre-aggregated tables keeps the app fast, read-only and independent of whether that laptop is on.
+2. **A GitHub Release, not a commit.** Uploading with `--clobber` replaces the files in place, so nothing grows the git history, and the download URL is public, so the app needs no secrets.
+3. **One zip, built in a temp folder and renamed into place.** A visitor can never get a new manifest with old tables, and a failed export leaves the previous bundle whole.
+4. **Publishing can't break the pipeline.** It retries three times (30, 60, 120 s), checks the uploaded sizes, and then gives up with a warning. The app keeps serving the last good bundle and says how old it is.
+5. **A declared schema per table.** Every query is cast to it, and a table whose sources don't exist yet is written empty with the same columns, so the app can rely on the shape. `schema_version` guards against the app and the data drifting apart.
+6. **Privacy.** No ZIP codes or raw JSON are exported, and the most detailed geography is the state. The only per-complaint rows are the classifier's test narratives, with the fields CFPB itself publishes for each one (ID, date, company, state); the three narratives the PII flag caught are left out.
+7. **Tested offline.** Tests check every table's schema and the manifest, the atomic swap, publishing with a fake `gh` (retries, give-up, missing binary), the app's fallbacks (timeout, 404, corrupt zip, schema mismatch), and that every page renders on the bundled sample. One more test, skipped in CI, checks the export against known warehouse values: 185 flags (38 high), 11,362 complaints on 2025-11-15, Experian's 8,432 on 2026-10-06, and v2's 0.834 product accuracy.
