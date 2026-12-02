@@ -22,6 +22,10 @@ dev = [
     "scikit-learn>=1.5",
     # Phase 7: STL decomposition for the anomaly baseline (pulls in pandas).
     "statsmodels>=0.14",
+    # Phase 8: the dashboard app and its tests (also in dashboard/requirements.txt).
+    "streamlit>=1.50,<2",
+    "altair>=5.4,<7",
+    "pyarrow>=17",
 ]
 
 [build-system]

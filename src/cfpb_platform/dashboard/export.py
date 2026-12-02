@@ -486,3 +486,43 @@ def export(con: duckdb.DuckDBPyConnection, out_dir: str | Path, *, runs: list[di
         shutil.rmtree(tmp, ignore_errors=True)
         raise
     return ExportResult(path=target, manifest=manifest)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Export by hand. `--snapshot` refreshes the sample bundled with the app:
+
+        python -m cfpb_platform.dashboard.export --snapshot
+    """
+    import argparse
+    import os
+
+    p = argparse.ArgumentParser(description=main.__doc__)
+    p.add_argument("--db", default=os.getenv("CFPB_DB_PATH", "data/warehouse.duckdb"))
+    p.add_argument("--out", default="data/dashboard")
+    p.add_argument("--sample", action="store_true", help="trimmed export, like the snapshot")
+    p.add_argument("--snapshot", action="store_true",
+                   help="sample export copied to dashboard/snapshot/dashboard.zip")
+    a = p.parse_args(argv)
+    runs = checks = None
+    try:   # run and check history live in the Dagster instance, when there is one
+        from dagster import DagsterInstance
+
+        from ..orchestration.dashboard_assets import check_history, git_sha, run_history
+        inst = DagsterInstance.get()
+        runs, checks, sha = run_history(inst), check_history(inst), git_sha()
+    except Exception as e:  # noqa: BLE001
+        print(f"no Dagster history ({type(e).__name__}); those tables will be empty")
+        sha = None
+    con = duckdb.connect(a.db, read_only=True)
+    out = Path(a.out) / ("snapshot" if a.snapshot else "")
+    res = export(con, out, runs=runs, checks=checks, git_sha=sha, sample=a.sample or a.snapshot)
+    if a.snapshot:
+        dest = Path(__file__).resolve().parents[3] / "dashboard" / "snapshot" / BUNDLE_NAME
+        shutil.copy(res.path / BUNDLE_NAME, dest)
+        print(f"wrote {dest}")
+    for t, v in res.manifest["tables"].items():
+        print(f"{t:22} {v['rows']:>8,}")
+
+
+if __name__ == "__main__":
+    main()

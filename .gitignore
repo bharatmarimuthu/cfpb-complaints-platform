@@ -16,3 +16,4 @@ transform/.user.yml
 .tmp_dagster_home_*/
 .dagster/
 data/dashboard/
+!dashboard/snapshot/dashboard.zip

@@ -1,0 +1,7 @@
+# The dashboard only reads the published Parquet bundle; it needs none of the
+# pipeline's dependencies (DuckDB, dbt, Dagster).
+streamlit>=1.50,<2
+altair>=5.4,<7
+pandas>=2.2
+pyarrow>=17
+requests>=2.31
