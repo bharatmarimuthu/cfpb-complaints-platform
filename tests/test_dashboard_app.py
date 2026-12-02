@@ -105,3 +105,42 @@ def test_forced_snapshot(monkeypatch):
     monkeypatch.setenv("DASHBOARD_DATA", "snapshot")
     b = data.load("u", session=FakeSession(AssertionError("must not download")))
     assert b.source == "snapshot"
+
+
+# ---------- every page renders on the snapshot ----------
+
+PAGES = ["overview", "health", "trends", "anomalies", "evaluation", "classifier"]
+
+
+def run_page(page: str, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setenv("DASHBOARD_DATA", "snapshot")
+    at = AppTest.from_file(str(APP_DIR / "app.py"), default_timeout=60)
+    at.run()
+    if page != "overview":
+        at.switch_page(f"views/{page}.py").run()
+    return at
+
+
+@pytest.mark.parametrize("page", PAGES)
+def test_page_renders_on_the_snapshot(page, monkeypatch):
+    at = run_page(page, monkeypatch)
+    assert not at.exception, [e.value for e in at.exception]
+    assert len(at.title) == 1
+    captions = " ".join(c.value for c in at.caption)
+    assert "Data as of" in captions
+    # The sample is always labelled as such.
+    assert any("bundled sample" in w.value for w in at.warning)
+
+
+def test_anomaly_series_outside_the_sample_says_so(monkeypatch):
+    at = run_page("anomalies", monkeypatch)
+    snap = data.load()
+    have = set(snap["anomaly_series"].series_id)
+    missing = sorted(set(snap["anomaly_flags"].series_id) - have)
+    if not missing:
+        pytest.skip("every flagged series is in the sample")
+    at.selectbox(key="series_pick").set_value(missing[0]).run()
+    assert not at.exception
+    assert any("isn't in the sample" in i.value for i in at.info)

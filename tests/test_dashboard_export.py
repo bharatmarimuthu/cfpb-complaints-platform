@@ -3,6 +3,7 @@ the atomic swap, and the Dagster wiring. All offline."""
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 import json
 import zipfile
 from datetime import datetime
@@ -190,3 +191,36 @@ def test_daily_refresh_writes_and_publishes_the_bundle(tmp_path, monkeypatch):
     assert total == n == 400
     assert manifest["as_of"] and manifest["data_through"]
     assert manifest["tables"]["check_results"]["rows"] > 0    # read from the Dagster instance
+
+
+# ---------- known values, against the real warehouse (local only) ----------
+
+REAL_DB = Path(__file__).resolve().parents[1] / "data" / "warehouse.duckdb"
+
+
+@pytest.mark.skipif(not REAL_DB.exists(), reason="needs the real warehouse (not in CI)")
+def test_export_matches_known_warehouse_values(tmp_path):
+    try:
+        con = duckdb.connect(str(REAL_DB), read_only=True)
+    except duckdb.IOException as e:
+        pytest.skip(f"warehouse busy: {e}")
+    try:
+        cur = ex.export(con, tmp_path).path
+    finally:
+        con.close()
+    q = duckdb.connect()
+
+    def one(sql):
+        return q.execute(sql.replace("P/", f"{cur}/")).fetchall()
+
+    assert one("SELECT count(*), count(*) FILTER (WHERE severity = 'high') "
+               "FROM 'P/anomaly_flags.parquet'") == [(185, 38)]
+    assert one("SELECT sum(complaints) FROM 'P/daily_volume.parquet' "
+               "WHERE day = '2025-11-15'") == [(11362,)]
+    assert one("SELECT observed FROM 'P/anomaly_series.parquet' WHERE day = '2026-10-06' "
+               "AND series_id = 'company_product|Experian Information Solutions Inc.|"
+               "Credit reporting or other personal consumer reports'") == [(8432,)]
+    [(acc,)] = one("SELECT accuracy FROM 'P/classifier_metrics.parquet' "
+                   "WHERE version = 'v2' AND level = 'product' AND label = '__overall__'")
+    assert round(acc, 3) == 0.834
+    assert one("SELECT count(*) FROM 'P/narratives_test.parquet'") == [(996,)]

@@ -6,8 +6,9 @@ release. This module downloads it (cached for an hour), checks the schema
 version, and falls back to a small sample shipped with the app if anything
 goes wrong, saying why.
 
-DASHBOARD_DATA=snapshot forces the sample (tests, offline work);
-DASHBOARD_DATA_URL points at another bundle.
+DASHBOARD_DATA=snapshot forces the sample (tests, offline work),
+DASHBOARD_DATA=<path> reads a local dashboard.zip, and DASHBOARD_DATA_URL
+points at another published bundle.
 """
 from __future__ import annotations
 
@@ -79,6 +80,9 @@ def read_bundle(raw: bytes) -> tuple[dict[str, pd.DataFrame], dict]:
             raise BundleError(f"table {name} unreadable ({type(e).__name__})") from e
         if len(df) != info["rows"]:
             raise BundleError(f"table {name} has {len(df)} rows, manifest says {info['rows']}")
+        for col, typ in info.get("columns", {}).items():
+            if typ == "DATE" and col in df:     # parquet dates arrive as datetime.date objects
+                df[col] = pd.to_datetime(df[col])
         tables[name] = df
     return tables, manifest
 
@@ -102,8 +106,12 @@ def download(url: str, session=None) -> bytes:
 def load(url: str | None = None, session=None) -> Bundle:
     """The live bundle, or the sample with the reason it's being shown."""
     reason = None
-    if os.getenv("DASHBOARD_DATA") == "snapshot":
+    forced = os.getenv("DASHBOARD_DATA")
+    if forced == "snapshot":
         reason = "DASHBOARD_DATA=snapshot"
+    elif forced:    # a local dashboard.zip, e.g. data/dashboard/current/dashboard.zip
+        tables, manifest = read_bundle(Path(forced).read_bytes())
+        return Bundle(tables, manifest, "live")
     else:
         try:
             tables, manifest = read_bundle(
