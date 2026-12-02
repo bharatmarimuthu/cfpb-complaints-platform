@@ -22,7 +22,7 @@ from cfpb_platform.orchestration.anomaly_assets import (
 )
 from cfpb_platform.orchestration.assets import cfpb_dbt_assets, raw_complaints
 from cfpb_platform.orchestration.checks import raw_complaints_checks
-from cfpb_platform.orchestration.dashboard_assets import dashboard_export
+from cfpb_platform.orchestration.dashboard_assets import dashboard_export, dashboard_publish
 from cfpb_platform.orchestration.resources import (
     DBT_PROJECT_DIR,
     DuckDBWarehouse,
@@ -30,6 +30,7 @@ from cfpb_platform.orchestration.resources import (
     dbt_executable,
 )
 
+from test_dashboard_publish import FakePublisher
 from test_orchestration import FakeCFPBApi
 
 EXPORT = dg.AssetKey(["dashboard", "export"])
@@ -153,25 +154,33 @@ def test_export_is_in_daily_refresh_after_detection():
     assert dg.AssetKey(["anomaly", "flags"]) in graph.get(EXPORT).parent_keys
 
 
-def test_daily_refresh_writes_the_bundle(tmp_path, monkeypatch):
+def test_daily_refresh_writes_and_publishes_the_bundle(tmp_path, monkeypatch):
+    monkeypatch.setenv("_FAKE_CALLS", "0")
     path = str(tmp_path / "warehouse.duckdb")
     monkeypatch.setenv("CFPB_DB_PATH", path)
     out = tmp_path / "dashboard"
     with dg.instance_for_test() as instance:
         result = dg.materialize(
             [raw_complaints, raw_complaints_checks, cfpb_dbt_assets, anomaly_lag_curve,
-             anomaly_series_scope, anomaly_flags, dashboard_export],
+             anomaly_series_scope, anomaly_flags, dashboard_export, dashboard_publish],
             resources={
                 "warehouse": DuckDBWarehouse(db_path=path),
                 "cfpb_api": FakeCFPBApi(),
                 "keep_awake": KeepAwake(enabled=False),
                 "dbt": DbtCliResource(project_dir=str(DBT_PROJECT_DIR),
                                       dbt_executable=dbt_executable()),
+                "dashboard_publisher": FakePublisher(),
             },
-            run_config={"ops": {"dashboard__export": {"config": {"out_dir": str(out)}}}},
+            run_config={"ops": {
+                "dashboard__export": {"config": {"out_dir": str(out)}},
+                "dashboard__publish": {"config": {"out_dir": str(out)}},
+            }},
             instance=instance,
         )
     assert result.success
+    [published] = [c for c in result.get_asset_check_evaluations()
+                   if c.check_name == "dashboard_published"]
+    assert published.passed
     manifest = assert_bundle_matches_schema(out / "current")
     con = duckdb.connect(path, read_only=True)
     n = con.execute("SELECT count(*) FROM marts.fct_complaints").fetchone()[0]
